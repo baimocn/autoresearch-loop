@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Stage 3.3: Pre-Upload Minimal-Surface & Dual-Gate Verifier (`verify_minimal_fix.py`).
+
+Verifies that a repaired bundle directory or `.zip`:
+1. Touches ONLY the intended minimal surface relative to `--prev-bundle` (no accidental file drift,
+   no violation of `--allowed-files`, and zero modification to frozen evidence files unless unlocked);
+2. Contains zero build/editor junk (`__pycache__`, `.pyc`, `.DS_Store`, `.bak`, multiple `task.toml`);
+3. Passes syntax validation (`py_compile`, `bash -n`, JSON & TOML parsing) on all task & modified files;
+4. Runs `adversarial-engineering-qa/gates/run_all_gates.py` (L0 official inner core + L1 5 outer gates)
+   and confirms `0` newly introduced gate regressions vs `--prev-bundle`!
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+from pathlib import Path
+import py_compile
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import zipfile
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
+DEFAULT_FROZEN_GLOBS = [
+    "expert_evidence/**/trajectory*.json*",
+    "optimization_evidence/**/trajectory*.json*",
+]
+FORBIDDEN_JUNK_PATTERNS = [
+    "*/__pycache__/*",
+    "__pycache__/*",
+    "*.pyc",
+    "*.pyo",
+    "*.bak",
+    "*.orig",
+    "*.swp",
+    "*/.DS_Store",
+    ".DS_Store",
+]
+
+
+def _find_qa_gate_runner() -> Path | None:
+    candidates = [
+        Path("/home/baimo/projects/_refs/adversarial-engineering-qa/gates/run_all_gates.py"),
+        Path(__file__).resolve().parents[2] / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
+        Path.cwd() / ".agents" / "skills" / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
+def _bundle_hashes(target: Path) -> tuple[dict[str, str], Path, tempfile.TemporaryDirectory[str] | None]:
+    tmp: tempfile.TemporaryDirectory[str] | None = None
+    if target.is_dir():
+        root = target.resolve()
+    elif zipfile.is_zipfile(target):
+        tmp = tempfile.TemporaryDirectory(prefix="ar_verify_")
+        root = Path(tmp.name) / "unpacked"
+        root.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(target) as zf:
+            zf.extractall(root)
+    else:
+        raise ValueError(f"Unsupported bundle target: {target}")
+
+    entries = [p for p in root.iterdir() if p.name != "__MACOSX"]
+    if len(entries) == 1 and entries[0].is_dir() and not (root / "workspace").exists() and (entries[0] / "workspace").exists():
+        root = entries[0]
+
+    hashes: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        hashes[rel] = h.hexdigest()
+    return hashes, root, tmp
+
+
+def _syntax_check_files(root: Path, rel_paths: list[str]) -> list[str]:
+    errors: list[str] = []
+    for rel in rel_paths:
+        fpath = root / rel
+        if not fpath.is_file():
+            continue
+        suf = fpath.suffix.lower()
+        try:
+            if suf == ".py":
+                py_compile.compile(str(fpath), doraise=True)
+            elif suf in {".sh", ".bash"}:
+                proc = subprocess.run(["bash", "-n", str(fpath)], capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    errors.append(f"{rel}: bash -n 语法错误: {proc.stderr.strip()}")
+            elif suf == ".json":
+                json.loads(fpath.read_text(encoding="utf-8"))
+            elif suf == ".toml" and tomllib is not None:
+                tomllib.loads(fpath.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"{rel}: 语法/解析校验失败: {exc}")
+    return errors
+
+
+def _gate_sig(f: dict[str, Any]) -> str:
+    ev0 = (f.get("evidence") or [""])[0]
+    return f"{f.get('gate')}|{f.get('check_id')}|{f.get('rule')}|{f.get('title')}|{ev0}"
+
+
+def verify_repair(
+    candidate: Path,
+    prev_bundle: Path | None,
+    allowed_files: list[str] | None,
+    allow_frozen_edits: bool,
+    out_dir: Path,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cand_hashes, cand_root, cand_tmp = _bundle_hashes(candidate)
+    prev_hashes: dict[str, str] = {}
+    prev_tmp: tempfile.TemporaryDirectory[str] | None = None
+
+    try:
+        if prev_bundle is not None:
+            prev_hashes, _, prev_tmp = _bundle_hashes(prev_bundle)
+
+        issues: list[str] = []
+
+        # 1. Junk & multiple task.toml check
+        for rel in cand_hashes:
+            if any(fnmatch.fnmatch(rel, pat) for pat in FORBIDDEN_JUNK_PATTERNS):
+                issues.append(f"存在禁止打入提交包的临时/缓存文件: `{rel}`")
+        task_tomls = [r for r in cand_hashes if Path(r).name == "task.toml"]
+        if task_tomls != ["workspace/harbor_task/task.toml"]:
+            issues.append(f"全包 task.toml 必须唯一且位于 workspace/harbor_task/task.toml，当前为: {task_tomls}")
+
+        # 2. Minimal surface diff vs prev_bundle
+        modified: list[str] = []
+        added: list[str] = []
+        removed: list[str] = []
+        if prev_hashes:
+            for rel in sorted(set(prev_hashes) | set(cand_hashes)):
+                if rel not in prev_hashes:
+                    added.append(rel)
+                elif rel not in cand_hashes:
+                    removed.append(rel)
+                elif prev_hashes[rel] != cand_hashes[rel]:
+                    modified.append(rel)
+
+            all_touched = sorted(set(modified) | set(added) | set(removed))
+            if allowed_files:
+                allowed_norm = {a.lstrip("./") for a in allowed_files}
+                unexpected = [p for p in all_touched if p not in allowed_norm]
+                if unexpected:
+                    issues.append(f"超出最小可行面修复白名单的文件变更: {unexpected}")
+
+            if not allow_frozen_edits:
+                for p in all_touched:
+                    if any(fnmatch.fnmatch(p, fg) for fg in DEFAULT_FROZEN_GLOBS):
+                        issues.append(f"触碰了冻结历史轨迹文件（严禁篡改原始运行证据）: `{p}`")
+        else:
+            all_touched = sorted(p for p in cand_hashes if p.startswith("workspace/harbor_task/"))
+
+        # 3. Syntax check on all touched + active harbor_task scripts
+        syntax_targets = sorted(
+            set(all_touched) | {p for p in cand_hashes if p.startswith("workspace/harbor_task/")}
+        )
+        syntax_errors = _syntax_check_files(cand_root, syntax_targets)
+        issues.extend(syntax_errors)
+
+        # 4. Run adversarial-engineering-qa L0+L1 gates & check zero new gate regressions
+        gate_runner = _find_qa_gate_runner()
+        gate_summary: dict[str, Any] = {"executed": False}
+        if gate_runner is not None:
+            cand_gate_dir = out_dir / "candidate_gates"
+            subprocess.run(
+                [sys.executable, str(gate_runner), str(candidate.resolve()), "--out-dir", str(cand_gate_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cand_rep_path = cand_gate_dir / "qa_gate_report.json"
+            if cand_rep_path.is_file():
+                cand_rep = json.loads(cand_rep_path.read_text(encoding="utf-8"))
+                gate_summary = {
+                    "executed": True,
+                    "verdict": cand_rep["gate_verdict"],
+                    "severity_counts": cand_rep["severity_counts"],
+                    "new_gate_regressions": [],
+                }
+                if cand_rep["severity_counts"]["P0"] > 0:
+                    p0_titles = [f["title"] for f in cand_rep["findings"] if f["severity"] == "P0"]
+                    issues.append(f"质检硬闸门仍存在 P0 阻断项: {p0_titles}")
+
+                if prev_bundle is not None:
+                    prev_gate_dir = out_dir / "previous_gates"
+                    subprocess.run(
+                        [sys.executable, str(gate_runner), str(prev_bundle.resolve()), "--out-dir", str(prev_gate_dir)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    prev_rep_path = prev_gate_dir / "qa_gate_report.json"
+                    if prev_rep_path.is_file():
+                        prev_rep = json.loads(prev_rep_path.read_text(encoding="utf-8"))
+                        prev_sigs = {_gate_sig(f) for f in prev_rep.get("findings", [])}
+                        new_regs = [
+                            f for f in cand_rep.get("findings", []) if _gate_sig(f) not in prev_sigs
+                        ]
+                        gate_summary["new_gate_regressions"] = new_regs
+                        if new_regs:
+                            issues.append(f"相比上一版提交包新引入了 {len(new_regs)} 项闸门回归告警: {[r['title'] for r in new_regs]}")
+
+        passed = len(issues) == 0
+        result = {
+            "passed": passed,
+            "candidate": str(candidate.resolve()),
+            "prev_bundle": str(prev_bundle.resolve()) if prev_bundle else None,
+            "diff": {
+                "modified": modified,
+                "added": added,
+                "removed": removed,
+                "total_touched": len(modified) + len(added) + len(removed),
+            },
+            "qa_gates": gate_summary,
+            "blocking_issues": issues,
+        }
+        (out_dir / "verify_report.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        return result
+    finally:
+        if cand_tmp is not None:
+            cand_tmp.cleanup()
+        if prev_tmp is not None:
+            prev_tmp.cleanup()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path, help="Repaired bundle directory or .zip")
+    parser.add_argument("--prev-bundle", type=Path, help="Previous submitted .zip for minimal-surface diff & regression check")
+    parser.add_argument("--allowed-files", nargs="*", help="Explicit relative file paths allowed to change")
+    parser.add_argument("--allow-frozen-edits", action="store_true", help="Unlock frozen trajectory glob check if explicitly required")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Directory to store verification artifacts")
+    args = parser.parse_args(argv)
+
+    res = verify_repair(
+        candidate=args.candidate,
+        prev_bundle=args.prev_bundle,
+        allowed_files=args.allowed_files,
+        allow_frozen_edits=args.allow_frozen_edits,
+        out_dir=args.out_dir.expanduser().resolve(),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,5 +1,5 @@
 __pycache__/
-*.pyc
-_test/
-loop/
-*.zip
+*.py[cod]
+.DS_Store
+*.tmp
+.watch/

@@ -1,95 +1,103 @@
 ---
 name: autoresearch-loop
-description: "在单个对话里跑「质检 → 修复 → 再质检」闭环：主会话只做总控，QA 子代理再派孙代理读分片，修复子代理改包；磁盘状态机 + 两条哈希闸门 + 二态机械门禁保证阶段可恢复、结论可复核、工作区不互相污染。适用于 AutoResearch/Harbor 题包与类似交付物。"
+description: AutoResearch 题包飞书自适应盯盘告警与四步闭环返修 Skill（v4.0 从零重构版）。任何人接手即可自动检测并引导绑定个人飞书账号，由模型智能解析飞书文档定位放置完整提交包的多维表并部署本地告警监测；一旦质检或终检变动立即向模型对话框告警，并执行「1.多轮对比定性新引入回归 -> 2.最优最小可行面修复 -> 3.内外层硬闸门重验 -> 4.洁净打包上传并标记返修完成」闭环。
 ---
 
-# autoresearch-loop
+# AutoResearch 飞书自适应盯盘与四步闭环返修（v4.0）
 
-把质检和修复串成一个可恢复的循环，不用每轮开新对话搬运上下文。结论二态：**PASS / FAIL**。
+本 Skill 专职负责**题包提交后的飞书全生命周期盯盘、实时告警与精准返修闭环**（未提交题包的交付前深度自检与多包编排由姊妹 Skill `adversarial-engineering-qa` 提供底层闸门支撑，并在本 Skill 的验证环节自动联动调用）。
 
-**调度方式：workflows + loop（默认）**。用 `workflows/qa_repair_loop.dwf.ts` 作为唯一编排器：workflow 脚本用 `world.run` 调 `loopctl.py` 推进磁盘状态机，分片审阅由 workflow **顶层** `agent()` 完成（每个分片一个独立上下文），**不再使用“子代理里再派孙代理”的嵌套派发**。只有在没有 workflow 宿主时才回退到手工模式：主会话按 `loopctl.py next` 派一个 `general-purpose` 子代理，由它自己串行读分片并记 `serial_fallback`。
+---
 
-## 角色与写权限
+## 全流程四大核心能力与执行协议
 
-| 角色（workflow 顶层 agent） | 做什么 | 写哪里 |
-|---|---|---|
-| workflow 脚本（编排） | `world.run` 调 `loopctl.py`：init/verify/next/gate/record-qa/record-repair，推进状态 | 只读状态与摘要，不写业务文件 |
-| QA 负责人 agent | 解包、跑门禁、写 worklist 分片清单、合并分片、算覆盖率、写 verdict/handoff | `rounds/rNN/qa/` |
-| 分片审阅员 agent（每片一个，顶层） | 只读自己分片的文件，逐条答热点 | `rounds/rNN/qa/shards/<id>/` |
-| 修复工程师 agent | 按 verdict 修包、跑 CPU 验收、自查体积、打新包 | `rounds/rNN/repair/` |
+### 阶段一：开箱即检飞书绑定状态（未绑定时主动引导）
 
-这些 agent 都由 workflow 脚本在**同一层**创建，彼此不嵌套、不互相调用 Agent 工具。
-
-## 目录隔离
-
-```
-loop/<task>/
-  inputs/<包.zip>                  # 只读副本，永不在此解包
-  rounds/r01/qa/{workspace,shards,gates,coverage,official}
-  rounds/r01/repair/{src,out}
-  state.json
-```
-
-每轮从 zip 重新解包到自己的目录；QA 与修复不共享工作树；阶段之间只传 zip + JSON，不传目录、不传聊天记录。
-
-## 快速开始
+**任何人在新环境或新会话首次触发本 Skill 时，必须第一步运行：**
 
 ```bash
-python loopctl.py init --task auto2768 --zip "/path/to/包.zip" --max-rounds 3
-python loopctl.py status
-python loopctl.py next          # 打印当前阶段要派发的完整提示词
-python loopctl.py gate --task-root "<解包树>/harbor_task"   # 两态门禁 + 体积检查
+SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "$SKILL_DIR/scripts/lark_onboard.py" --verify-live
 ```
 
-把 `next` 的输出原样交给子代理。子代理写完后：
+- **若返回 `"bound": true`**：提取当前用户名 `user_name` 与 `open_id`，直接进入下一阶段（同时检查 `<workspace>/.watch/pending_alerts.jsonl` 是否有未读告警：`python3 "$SKILL_DIR/scripts/lark_watch_daemon.py" --workspace "$PWD" --pending-alerts`）。
+- **若返回 `"bound": false`（`CLI_MISSING` / `AUTH_REQUIRED` / `TOKEN_REFRESH_FAILED`）**：
+  - 立即停止后续操作，按脚本输出的 `guide` 清晰引导用户在终端执行 `~/.local/bin/lark-cli auth login` 扫码授权绑定其本人飞书账号；
+  - 待用户告知扫码完成后，重新运行 `lark_onboard.py --verify-live` 确认身份就绪。
 
+---
+
+### 阶段二：模型智能寻址飞书提交表 & 部署本地实时告警
+
+当当前工作区尚无 `.watch/watch_profile.json`（或用户给出了新的飞书知识库/文档/多维表链接）时：
+
+1. **调用探查脚本解析文档与多维表结构**：
+   ```bash
+   python3 "$SKILL_DIR/scripts/lark_discover.py" inspect "<用户提供的飞书链接或base_token>"
+   ```
+2. **由模型进行语义判断与核对**（参考 `references/feishu-schema-heuristics.md`）：
+   - 从输出中定位承载本人题目的提交子表（`table_id`）、本人负责的题目行（`record_id -> task_id`）；
+   - 精确区分**提交包附件列**（如 `完整提交包.zip`）与**超大包互斥链接列**（如 `完整提交包（附件无法上传时使用）`）；
+   - 完整纳入**静态质检**与**动态终检**的状态列、不通过原因列、报告附件列及 `返修状态` 列。
+3. **向用户展示映射摘要确认后落盘并建立基线**：
+   ```bash
+   python3 "$SKILL_DIR/scripts/lark_discover.py" save-profile --workspace "$PWD" --profile-json '@/tmp/confirmed_profile.json'
+   python3 "$SKILL_DIR/scripts/lark_watch_daemon.py" --workspace "$PWD" --init
+   ```
+4. **启动直达模型对话框的实时告警监听（双通道）**：
+   - **对话内原生实时唤醒（Antigravity 首选）**：调用内置 `schedule` 工具设置每 3 分钟（`CronExpression="*/3 * * * *"`，`IsDaemon=true`）后台唤醒任务，提示词设为运行 `python3 "$SKILL_DIR/scripts/lark_watch_daemon.py" --workspace "$PWD" --once`——无变化静默结束，一旦输出 `[DIALOG_ALERT]` 立即在当前对话框向用户拉响告警并自动进入阶段三！
+   - **系统级持久化守护（跨会话/关机重启不丢）**：按需执行 `python3 "$SKILL_DIR/scripts/lark_watch_daemon.py" --workspace "$PWD" --install-systemd --interval 180`。
+
+---
+
+### 阶段三：收到变动告警后的「四步闭环返修引擎」
+
+每当监测脚本捕获到质检报告更新或状态/原因变动（已自动将新报告下载解压至 `reports/<YYYY-MM-DD>/`），严格按以下 4 步推进，**严禁跳步**：
+
+#### Step 1 · 对比前几轮报告，精准定性是否为新引入的回归错误
 ```bash
-# QA 轮
-python loopctl.py record-qa --verdict "<qa>/verdict.json" --handoff "<qa>/handoff.json"
-
-# 修复轮
-python loopctl.py record-repair --zip "<新包.zip>" --report "<report.md>"
-
-# 随时
-python loopctl.py verify
-python loopctl.py stop --reason "no_progress: <缺陷>"
+python3 "$SKILL_DIR/scripts/report_delta.py" \
+  /path/to/new_report_dir_or_json \
+  --prior /path/to/round1_report /path/to/round2_report \
+  --prev-zip /path/to/prev_submitted.zip \
+  --curr-zip /path/to/curr_submitted.zip \
+  --out-dir ./reports/_delta_current
 ```
+- 逐条审阅输出的四类定性：
+  - 🔴 `REGRESSION_NEWLY_INTRODUCED`（上轮通过、本轮因上轮修改文件引发的新回归错误）-> 最高优先级回溯上轮补丁副作用；
+  - 🟠 `CARRYOVER_INCOMPLETE_FIX`（前轮未修净或漏改关联副本）-> 查全量副本；
+  - 🟡 `NEWLY_EXPOSED_LEGACY`（评审深挖或 `0.5.6` 标准升级暴露的历史存量问题）-> 精准定点修复；
+  - 🔵 `PLATFORM_OR_INSPECTION_FAULT`（平台/环境侧瞬态故障）-> **严禁盲改合规题包**，输出标准复核/重跑说明交由用户反馈平台。
 
-## 状态机
+#### Step 2 · 实施最优的最小可行面修复（Minimal Viable Surface）
+- 严格遵循 `references/minimal-repair-playbook.md` 列出《三栏最小修复契约》（必改最小根因集 + 全关联副本清单 + 严禁触碰的冻结红线清单）；
+- 由主力强模型直接操刀代码与文档同步修改，确保不破坏任何已固化实验轨迹与校准原始数据。
 
+#### Step 3 · 上传前双重闭环验证（语法 + 白名单 Diff + 质检内外层硬闸门）
+```bash
+python3 "$SKILL_DIR/scripts/verify_minimal_fix.py" \
+  /path/to/repaired_bundle_dir \
+  --prev-bundle /path/to/curr_submitted.zip \
+  --allowed-files workspace/harbor_task/tests/grader.py \
+  --out-dir ./reports/_verify_current
 ```
-qa --(FAIL 且未到 max_rounds)--> repair --> qa ...
-qa --(PASS 且 blocking=0)--> done
-qa --(round >= max_rounds)--> stopped
-qa --(同一组 blocking 连续两轮不变)--> stopped
-```
+- 必须同时满足：① 修改文件 100% 在最小白名单内且无冻结文件被篡改；② 无 `.pyc`/`__pycache__`/多余 `task.toml`；③ 全量语法校验通过；④ 自动联动运行 `adversarial-engineering-qa` 内外层硬闸门 `P0 == 0` 且 **`new_gate_regressions == 0`**（并按需对变更面补做 L2 强模型对抗复核）。
 
-哈希与门禁：`record-qa` 校验 verdict/handoff 的 `input_sha256` 与 round，并要求 `current_standard_gate` 产物存在；`PASS` 还要求门禁判定通过、`shipping_limits` 无 fail。`record-repair` 拒绝与输入同哈希的“假修复包”；`verify` 随时复算输入、原始包与历轮修复包 SHA。
+#### Step 4 · 洁净打包、受控上传替换与标记「返修完成」
+1. **洁净重打包并生成 Dry-Run 上传预案**：
+   ```bash
+   python3 "$SKILL_DIR/scripts/publish_submission.py" pack /path/to/repaired_bundle_dir ./submissions/<task>-完整提交包-v<N+1>.zip
+   python3 "$SKILL_DIR/scripts/publish_submission.py" publish --workspace "$PWD" --task-id <task> --zip ./submissions/<task>-完整提交包-v<N+1>.zip
+   ```
+2. **向用户展示预演摘要并请求明确授权**（绝不未经确认私自写飞书！）。
+3. **获用户明确同意后，执行四步原子写回与回读核验**：
+   ```bash
+   python3 "$SKILL_DIR/scripts/publish_submission.py" publish --workspace "$PWD" --task-id <task> --zip ./submissions/<task>-完整提交包-v<N+1>.zip --user-authorized
+   ```
+   *(自动完成：核验非 `质检中` 且互斥链接列为空 -> 上传新 zip -> 移除旧附件 Token -> 更新 `返修状态=返修完成` -> 线上回读确认唯一附件与状态 -> 刷新本地盯盘基线)*
 
-## 检查口径
+---
 
-- 机械切片与格式校验：`adversarial-engineering-qa/scripts/extract_worklist.py`（v3.3 确定性导出 `V_public`/`T_trusted`/双向契约/多副本/归因/平台预检五份工作单，兼容旧 `current_standard_gate`）+ `scripts/check_align.py`（官方 90 项 `check_id` 与 13 `rule` 强校验）+ 本仓库 `scripts/check_shipping_limits.py`（体积、快照源、digest、apt 版本、凭证、BuildKit secret、唯一 `task.toml`、禁 `docker_image`、构建期 GPU、amd64、Compose）。
-- 原子决策判读：QA 负责人与分片审阅员按 `adversarial-engineering-qa/references/08-原子决策树.md` 与 `09-平台最新政策与终检口径.md` 逐项回答 Yes/No（严禁跳过 `V_public` 误报公开镜像限制，严禁把 L0 实锤缺陷降级成建议）。
-- 五类终检问题：难度过低、难度过高/无高分合法解（`[0.15, 0.8]`）、失败写成普通 0、Verifier 预算失配、评分门/合同与防作弊。
-- 交付合同：`solution/solve.sh` Oracle 入口、依赖锁全、正式 reward 二选一、候选 hard gate −10。
-- 平台侧故障与专家侧缺陷分开记（`responsible`），平台项不计 blocking。
-
-## 文件
-
-- `loopctl.py`：状态机 CLI（纯 stdlib）
-- `scripts/check_shipping_limits.py`：交付体积与构建可复现性检查（纯 stdlib）
-- `workflows/qa_repair_loop.dwf.ts`：**默认编排器**（workflows + loop，顶层 agent，不嵌套）
-- `prompts/00-main-orchestrator.md`：总控纪律（默认 workflow 模式 + 手工回退）
-- `prompts/01-qa-manager.md`：QA 负责人（门禁、五类问题、合并）
-- `prompts/02-shard-worker.md`：分片审阅员模板
-- `prompts/03-repair-agent.md`：修复工程师
-- `schemas/`：state / handoff / verdict 的 JSON Schema（v2）
-- `docs/`：飞书文档快照与 `00-sources.md` 来源索引
-
-## 设计边界
-
-- 孙代理看不到主会话与子代理上下文，给它的提示词必须自带文件清单、输出目录与验收标准。
-- 嵌套派发已被移除：分片审阅由 workflow 顶层 agent 完成，审计轨迹直接来自 workflow，不再靠 `execution_mode` 自报。
-- 并发共享，workflow 中同轮的分片审阅员并行；建议每轮不超过 4 个，完成一个由下一轮接续。
-- 主控只读摘要 JSON，不读全量报告；抽检必须回源到 file:line。
-- 镜像体积与实际层数要构建后才知道，静态检查只覆盖包体与最大单文件。
+## 参考文档
+- `references/feishu-schema-heuristics.md`：飞书多维表字段语义映射与权限边界指南
+- `references/minimal-repair-playbook.md`：最小可行面修复法则、冻结红线与上传安全纪律
