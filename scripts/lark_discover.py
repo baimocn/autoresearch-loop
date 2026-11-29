@@ -110,7 +110,9 @@ def _heuristic_column_roles(fields: list[dict[str, Any]]) -> dict[str, Any]:
         return matched
 
     return {
-        "task_id_field": pick_one([r"^题号$", r"^ID$", r"题目编号", r"task[_\s]*id", r"论文编号", r"^编号$"]),
+        "task_id_field": pick_one(
+            [r"^题号$", r"题目\s*ID", r"论文\s*ID", r"任务\s*ID", r"^ID$", r"题目编号", r"task[_\s]*id", r"论文编号", r"^编号$"]
+        ),
         "owner_field": pick_one([r"标注专家", r"负责人", r"出题人", r"专家", r"作者", r"领题人", r"owner"]),
         "package_attachment_field": pick_one(
             [r"完整提交包\.zip", r"^完整提交包$", r"提交包.*\.zip", r"题包附件", r"^提交附件$"]

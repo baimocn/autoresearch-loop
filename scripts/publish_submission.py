@@ -80,6 +80,19 @@ def clean_pack_directory(source_dir: Path, out_zip: Path) -> dict[str, Any]:
     if task_tomls != ["workspace/harbor_task/task.toml"]:
         raise SystemExit(f"全包只允许存在唯一 workspace/harbor_task/task.toml，当前检出: {task_tomls}")
 
+    # Pre-pack launch script hygiene: block Windows CRLF & ensure executable bit on entry scripts
+    for rel in rel_files:
+        if rel.startswith("workspace/harbor_task/") and Path(rel).suffix.lower() in {".sh", ".bash"}:
+            if "paper_reproduction" in Path(rel).parts:
+                continue
+            sp = source_dir / rel
+            if b"\r\n" in sp.read_bytes():
+                raise SystemExit(f"阻断打包：启动脚本 `{rel}` 包含 Windows CRLF (\\r\\n) 换行符，请先转为 Unix LF！")
+            if rel in {"workspace/harbor_task/tests/test.sh", "workspace/harbor_task/solution/solve.sh"}:
+                mode = sp.stat().st_mode
+                if not (mode & 0o111):
+                    os.chmod(sp, mode | 0o755)
+
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = out_zip.with_suffix(".zip.tmp")
     if tmp_zip.exists():

@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-"""Stage 2: Local Feishu Submission Watcher & Real-Time Model Dialog Alert Bridge.
+"""Stage 2: Local Feishu Submission Watcher & Real-Time Model Dialog Alert Bridge (v4.1).
 
 Features:
-- Polls pinned `record_id`s via lightweight `base +record-get` (falls back to `+record-list` if dynamic).
+- Polls pinned `record_id`s via lightweight `base +record-get` (falls back to `+record-list` when syncing).
+- `--sync-records`: Dynamically detects newly claimed tasks for the bound owner and updates `watch_profile.json`.
 - Monitors BOTH static QA (`静态质检*`) and dynamic final inspection (`终检*`) statuses, reasons, and attachments.
-- Automatically downloads & unpacks newly changed QA report attachments into `<workspace>/reports/<YYYY-MM-DD>/`.
-- Writes structured alerts to `<workspace>/.watch/pending_alerts.jsonl` & `latest_alert.md` and exits with
-  code `10` (when `--exit-code-on-alert` is set) or prints `[DIALOG_ALERT]` to wake up the model dialog!
-- Can also generate & enable a persistent `systemd --user` timer (`--install-systemd`).
-
-Usage:
-  python3 scripts/lark_watch_daemon.py --workspace /path/to/ws --init
-  python3 scripts/lark_watch_daemon.py --workspace /path/to/ws --once
-  python3 scripts/lark_watch_daemon.py --workspace /path/to/ws --pending-alerts [--ack]
-  python3 scripts/lark_watch_daemon.py --workspace /path/to/ws --install-systemd --interval 180
+- Safely downloads & unpacks newly changed QA report attachments (with Zip-Slip protection!) into
+  `<workspace>/reports/<YYYY-MM-DD>/`.
+- Writes structured alerts to `<workspace>/.watch/pending_alerts.jsonl` & `latest_alert.md`, optionally fires
+  Linux desktop `notify-send` popups (`--notify-desktop`), and prints `[DIALOG_ALERT]` on changes.
 """
 from __future__ import annotations
 
@@ -22,6 +17,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -32,7 +28,7 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from lark_client import atomic_write_json, find_lark_bin, run_lark_json
+from lark_client import atomic_write_json, find_lark_bin, run_lark_json, safe_extract_zip
 
 
 def _normalize_cell(val: Any) -> str:
@@ -74,6 +70,16 @@ def _extract_attachments(val: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _notify_desktop(title: str, body: str) -> None:
+    ns = shutil.which("notify-send")
+    if not ns:
+        return
+    try:
+        subprocess.run([ns, "-u", "normal", title, body[:300]], timeout=5, check=False)
+    except Exception:
+        pass
+
+
 def _download_and_unpack_report(
     *,
     base_token: str,
@@ -89,10 +95,11 @@ def _download_and_unpack_report(
     safe_task = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id) or record_id
     dest_dir = reports_root / date_str / f"{safe_task}_{token_short}"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    raw_file = dest_dir / att["name"]
+    safe_name = Path(att["name"]).name or f"report_{token_short}.bin"
+    raw_file = dest_dir / safe_name
 
     result_meta: dict[str, Any] = {
-        "name": att["name"],
+        "name": safe_name,
         "file_token": att["file_token"],
         "saved_path": str(raw_file),
         "unpacked_dir": None,
@@ -129,13 +136,61 @@ def _download_and_unpack_report(
         result_meta["downloaded"] = True
         if zipfile.is_zipfile(raw_file):
             unpack_dir = dest_dir / "extracted"
-            unpack_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(raw_file) as zf:
-                zf.extractall(unpack_dir)
-            result_meta["unpacked_dir"] = str(unpack_dir)
+            try:
+                safe_extract_zip(raw_file, unpack_dir)
+                result_meta["unpacked_dir"] = str(unpack_dir)
+            except Exception as exc:
+                result_meta["unpack_error"] = str(exc)
     else:
         result_meta["error"] = (proc.stderr or proc.stdout or "")[:300]
     return result_meta
+
+
+def sync_owner_records(workspace: Path) -> dict[str, Any]:
+    """Discover newly claimed tasks for the bound user in configured tables and update watch_profile.json."""
+    profile_path = workspace / ".watch" / "watch_profile.json"
+    if not profile_path.is_file():
+        raise SystemExit(f"未找到监测配置文件 {profile_path}")
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    base_token = str(profile["base_token"])
+    owner_info = profile.get("owner") or {}
+    owner_terms = [t for t in (owner_info.get("user_name"), owner_info.get("open_id")) if t]
+
+    added: list[dict[str, str]] = []
+    for idx, tcfg in enumerate(profile.get("tables", [])):
+        if idx > 0:
+            time.sleep(1.8)
+        tid = tcfg["table_id"]
+        rec_map: dict[str, str] = tcfg.setdefault("records", {})
+        roles = tcfg.get("roles") or {}
+        resp = run_lark_json(
+            ["base", "+record-list", "--base-token", base_token, "--table-id", tid, "--as", "user", "--format", "json", "--limit", "200"]
+        )
+        if not resp.get("ok", True) or "data" not in resp:
+            continue
+        d = resp["data"]
+        cols = d.get("fields") or []
+        rows = d.get("data") or []
+        rids = d.get("record_id_list") or []
+        t_field = roles.get("task_id_field")
+        for r_i, row in enumerate(rows):
+            rid = rids[r_i] if r_i < len(rids) else ""
+            if not rid or rid in rec_map:
+                continue
+            dumped = json.dumps(row, ensure_ascii=False)
+            if owner_terms and not any(term in dumped for term in owner_terms):
+                continue
+            task_val = ""
+            if t_field and t_field in cols:
+                task_val = _normalize_cell(row[cols.index(t_field)])
+            elif row and isinstance(row[0], str):
+                task_val = row[0].strip()
+            rec_map[rid] = task_val or rid
+            added.append({"table_id": tid, "record_id": rid, "task_id": rec_map[rid]})
+
+    if added:
+        atomic_write_json(profile_path, profile, mode=0o600)
+    return {"ok": True, "newly_discovered_records": added}
 
 
 def _fetch_watched_records(base_token: str, table_cfg: dict[str, Any]) -> tuple[list[str], list[list[Any]], list[str]]:
@@ -156,7 +211,9 @@ def _fetch_watched_records(base_token: str, table_cfg: dict[str, Any]) -> tuple[
     return d.get("fields", []), d.get("data", []), d.get("record_id_list", [])
 
 
-def poll_once(workspace: Path, *, init_only: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
+def poll_once(
+    workspace: Path, *, init_only: bool = False, notify_desktop: bool = False
+) -> tuple[list[dict[str, Any]], list[str]]:
     watch_dir = workspace / ".watch"
     profile_path = watch_dir / "watch_profile.json"
     state_path = watch_dir / "watch_state.json"
@@ -232,7 +289,6 @@ def poll_once(workspace: Path, *, init_only: bool = False) -> tuple[list[dict[st
 
             new_tasks_state[task_id] = snap_entry
 
-            # Compare against prior snapshot if not init_only and prior state existed
             if not init_only and task_id in old_state:
                 prev_entry = old_state[task_id]
                 prev_fields = prev_entry.get("fields", {})
@@ -243,7 +299,6 @@ def poll_once(workspace: Path, *, init_only: bool = False) -> tuple[list[dict[st
                         field_changes.append({"field": col, "old": old_v[:500], "new": new_v[:500]})
 
                 if field_changes:
-                    # Download any newly added attachments
                     downloaded_reports: list[dict[str, Any]] = []
                     for col, new_atts in snap_entry["attachments"].items():
                         old_tokens = {
@@ -275,7 +330,6 @@ def poll_once(workspace: Path, *, init_only: bool = False) -> tuple[list[dict[st
                         }
                     )
 
-    # Preserve old state for tasks whose table failed transiently so we don't lose baseline
     merged_tasks = {**old_state, **new_tasks_state}
     atomic_write_json(
         state_path,
@@ -294,9 +348,12 @@ def poll_once(workspace: Path, *, init_only: bool = False) -> tuple[list[dict[st
                 f.write(json.dumps(al, ensure_ascii=False) + "\n")
 
         md = ["# 🚨 飞书题包质检/终检变动实时告警", ""]
+        summary_bits: list[str] = []
         for al in alerts:
             md.append(f"## 题号 `{al['task_id']}`（{al['table_name']} / `{al['record_id']}`）")
             md.append(f"- **捕获时间**: `{al['timestamp']}`")
+            cols_changed = [ch["field"] for ch in al["changes"]]
+            summary_bits.append(f"{al['task_id']}({','.join(cols_changed)})")
             for ch in al["changes"]:
                 md.append(f"- **字段 `{ch['field']}` 变动**: `{ch['old'] or '(空)'}` -> `{ch['new'] or '(空)'}`")
             for dl in al["downloaded_reports"]:
@@ -307,6 +364,9 @@ def poll_once(workspace: Path, *, init_only: bool = False) -> tuple[list[dict[st
             md.append("")
         md.append("> 请立即调用 `report_delta.py` 执行 Step 1 多轮报告对比与回归错误定性分析！")
         latest_md.write_text("\n".join(md) + "\n", encoding="utf-8")
+
+        if notify_desktop:
+            _notify_desktop("飞书题包质检状态变动告警", "变动题目：" + "；".join(summary_bits))
 
     return alerts, errors
 
@@ -325,7 +385,7 @@ Description=AutoResearch Feishu QA Watch ({workspace})
 [Service]
 Type=oneshot
 WorkingDirectory={workspace}
-ExecStart={sys.executable} {Path(__file__).resolve()} --workspace {workspace} --once
+ExecStart={sys.executable} {Path(__file__).resolve()} --workspace {workspace} --once --notify-desktop
 """
     timer_txt = f"""[Unit]
 Description=Periodic Feishu QA Watch Timer ({workspace})
@@ -350,12 +410,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--init", action="store_true", help="Initialize baseline snapshot silently without alerting")
     parser.add_argument("--once", action="store_true", help="Poll once and emit [DIALOG_ALERT] if changed")
+    parser.add_argument("--sync-records", action="store_true", help="Discover newly claimed tasks for owner and update watch_profile.json")
     parser.add_argument("--daemon", action="store_true", help="Run continuous foreground loop")
     parser.add_argument("--interval", type=int, default=180, help="Polling interval in seconds (default: 180s = 3min)")
+    parser.add_argument("--notify-desktop", action="store_true", help="Send desktop notification via notify-send on alert")
     parser.add_argument("--exit-code-on-alert", action="store_true", help="Exit 10 when an alert is triggered")
     parser.add_argument("--pending-alerts", action="store_true", help="Print unacknowledged alerts for model dialog")
     parser.add_argument("--ack", action="store_true", help="Archive pending_alerts.jsonl after reading")
-    parser.add_argument("--install-systemd", action="store_true", help="Install & start systemd --user timer")
+    parser.add_argument("--install-systemd", action="store_true", help="Install & start silent systemd --user timer with desktop notifications")
     args = parser.parse_args(argv)
 
     ws = args.workspace.expanduser().resolve()
@@ -363,6 +425,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.install_systemd:
         info = install_systemd_timer(ws, args.interval)
         print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.sync_records:
+        res = sync_owner_records(ws)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.pending_alerts:
@@ -386,13 +453,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.daemon:
         while True:
-            alerts, _ = poll_once(ws, init_only=False)
+            alerts, _ = poll_once(ws, init_only=False, notify_desktop=args.notify_desktop)
             if alerts:
                 print("[DIALOG_ALERT] " + json.dumps(alerts, ensure_ascii=False), flush=True)
             time.sleep(max(30, args.interval))
 
-    # Default / --once
-    alerts, errs = poll_once(ws, init_only=False)
+    alerts, errs = poll_once(ws, init_only=False, notify_desktop=args.notify_desktop)
     if alerts:
         print("[DIALOG_ALERT]")
         print((ws / ".watch" / "latest_alert.md").read_text(encoding="utf-8"))

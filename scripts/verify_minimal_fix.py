@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Stage 3.3: Pre-Upload Minimal-Surface & Dual-Gate Verifier (`verify_minimal_fix.py`).
+"""Stage 3.3: Pre-Upload Minimal-Surface & Dual-Gate Verifier (`verify_minimal_fix.py`, v4.1).
 
 Verifies that a repaired bundle directory or `.zip`:
 1. Touches ONLY the intended minimal surface relative to `--prev-bundle` (no accidental file drift,
-   no violation of `--allowed-files`, and zero modification to frozen evidence files unless unlocked);
-2. Contains zero build/editor junk (`__pycache__`, `.pyc`, `.DS_Store`, `.bak`, multiple `task.toml`);
-3. Passes syntax validation (`py_compile`, `bash -n`, JSON & TOML parsing) on all task & modified files;
-4. Runs `adversarial-engineering-qa/gates/run_all_gates.py` (L0 official inner core + L1 5 outer gates)
-   and confirms `0` newly introduced gate regressions vs `--prev-bundle`!
+   no violation of `--allowed-files`, and zero modification to frozen evidence trajectories/rewards
+   unless explicitly unlocked);
+2. Safely extracts archives (Zip-Slip protected) and reuses already-unpacked directories (eliminating
+   double unzipping of 1.7GB+ archives!);
+3. Contains zero build/editor junk (`__pycache__`, `.pyc`, `.DS_Store`, `.bak`, multiple `task.toml`,
+   or `.sh` CRLF line endings);
+4. Passes syntax validation (`py_compile`, `bash -n`, JSON & TOML parsing) on all task & modified files;
+5. Runs `adversarial-engineering-qa/gates/run_all_gates.py` (L0 official inner core + L1 5 outer gates)
+   and confirms `0` P0 blockers and `0` newly introduced gate regressions vs `--prev-bundle`!
 """
 from __future__ import annotations
 
@@ -15,7 +19,8 @@ import argparse
 import fnmatch
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import py_compile
 import subprocess
 import sys
@@ -23,15 +28,17 @@ import tempfile
 from typing import Any
 import zipfile
 
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+from lark_client import safe_extract_zip
+
 try:
     import tomllib
 except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
-DEFAULT_FROZEN_GLOBS = [
-    "expert_evidence/**/trajectory*.json*",
-    "optimization_evidence/**/trajectory*.json*",
-]
 FORBIDDEN_JUNK_PATTERNS = [
     "*/__pycache__/*",
     "__pycache__/*",
@@ -45,12 +52,31 @@ FORBIDDEN_JUNK_PATTERNS = [
 ]
 
 
+def _is_frozen_evidence_path(rel_posix: str) -> bool:
+    """Robustly detect frozen historical trajectories & original reward files (no fragile fnmatch `**`)."""
+    p = PurePosixPath(rel_posix)
+    parts = p.parts
+    if not parts:
+        return False
+    if parts[0] in {"expert_evidence", "optimization_evidence"}:
+        name = p.name.lower()
+        if name.startswith("trajectory") or name in {"reward.json", "reward.txt"}:
+            return True
+    return False
+
+
 def _find_qa_gate_runner() -> Path | None:
-    candidates = [
-        Path("/home/baimo/projects/_refs/adversarial-engineering-qa/gates/run_all_gates.py"),
-        Path(__file__).resolve().parents[2] / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
-        Path.cwd() / ".agents" / "skills" / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
-    ]
+    candidates: list[Path] = []
+    if os.environ.get("AUTORESEARCH_QA_DIR"):
+        candidates.append(Path(os.environ["AUTORESEARCH_QA_DIR"]).expanduser() / "gates" / "run_all_gates.py")
+    candidates.extend(
+        [
+            Path(__file__).resolve().parents[2] / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
+            Path.cwd() / ".agents" / "skills" / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
+            Path.home() / ".agents" / "skills" / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
+            Path.home() / ".gemini" / "antigravity" / "skills" / "adversarial-engineering-qa" / "gates" / "run_all_gates.py",
+        ]
+    )
     for c in candidates:
         if c.is_file():
             return c.resolve()
@@ -64,9 +90,7 @@ def _bundle_hashes(target: Path) -> tuple[dict[str, str], Path, tempfile.Tempora
     elif zipfile.is_zipfile(target):
         tmp = tempfile.TemporaryDirectory(prefix="ar_verify_")
         root = Path(tmp.name) / "unpacked"
-        root.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(target) as zf:
-            zf.extractall(root)
+        safe_extract_zip(target, root)
     else:
         raise ValueError(f"Unsupported bundle target: {target}")
 
@@ -98,6 +122,8 @@ def _syntax_check_files(root: Path, rel_paths: list[str]) -> list[str]:
             if suf == ".py":
                 py_compile.compile(str(fpath), doraise=True)
             elif suf in {".sh", ".bash"}:
+                if b"\r\n" in fpath.read_bytes():
+                    errors.append(f"{rel}: 含 Windows CRLF (\\r\\n) 换行符，Linux 容器将报错")
                 proc = subprocess.run(["bash", "-n", str(fpath)], capture_output=True, text=True, check=False)
                 if proc.returncode != 0:
                     errors.append(f"{rel}: bash -n 语法错误: {proc.stderr.strip()}")
@@ -125,11 +151,12 @@ def verify_repair(
     out_dir.mkdir(parents=True, exist_ok=True)
     cand_hashes, cand_root, cand_tmp = _bundle_hashes(candidate)
     prev_hashes: dict[str, str] = {}
+    prev_root: Path | None = None
     prev_tmp: tempfile.TemporaryDirectory[str] | None = None
 
     try:
         if prev_bundle is not None:
-            prev_hashes, _, prev_tmp = _bundle_hashes(prev_bundle)
+            prev_hashes, prev_root, prev_tmp = _bundle_hashes(prev_bundle)
 
         issues: list[str] = []
 
@@ -163,25 +190,25 @@ def verify_repair(
 
             if not allow_frozen_edits:
                 for p in all_touched:
-                    if any(fnmatch.fnmatch(p, fg) for fg in DEFAULT_FROZEN_GLOBS):
-                        issues.append(f"触碰了冻结历史轨迹文件（严禁篡改原始运行证据）: `{p}`")
+                    if _is_frozen_evidence_path(p):
+                        issues.append(f"触碰了冻结历史轨迹或原始分数文件（严禁篡改原始运行证据）: `{p}`")
         else:
             all_touched = sorted(p for p in cand_hashes if p.startswith("workspace/harbor_task/"))
 
-        # 3. Syntax check on all touched + active harbor_task scripts
+        # 3. Syntax & CRLF check on all touched + active harbor_task scripts
         syntax_targets = sorted(
             set(all_touched) | {p for p in cand_hashes if p.startswith("workspace/harbor_task/")}
         )
         syntax_errors = _syntax_check_files(cand_root, syntax_targets)
         issues.extend(syntax_errors)
 
-        # 4. Run adversarial-engineering-qa L0+L1 gates & check zero new gate regressions
+        # 4. Run adversarial-engineering-qa L0+L1 gates directly on unpacked dirs (zero double unzip!)
         gate_runner = _find_qa_gate_runner()
         gate_summary: dict[str, Any] = {"executed": False}
         if gate_runner is not None:
             cand_gate_dir = out_dir / "candidate_gates"
             subprocess.run(
-                [sys.executable, str(gate_runner), str(candidate.resolve()), "--out-dir", str(cand_gate_dir)],
+                [sys.executable, str(gate_runner), str(cand_root), "--out-dir", str(cand_gate_dir)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -199,10 +226,10 @@ def verify_repair(
                     p0_titles = [f["title"] for f in cand_rep["findings"] if f["severity"] == "P0"]
                     issues.append(f"质检硬闸门仍存在 P0 阻断项: {p0_titles}")
 
-                if prev_bundle is not None:
+                if prev_root is not None:
                     prev_gate_dir = out_dir / "previous_gates"
                     subprocess.run(
-                        [sys.executable, str(gate_runner), str(prev_bundle.resolve()), "--out-dir", str(prev_gate_dir)],
+                        [sys.executable, str(gate_runner), str(prev_root), "--out-dir", str(prev_gate_dir)],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -248,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("candidate", type=Path, help="Repaired bundle directory or .zip")
     parser.add_argument("--prev-bundle", type=Path, help="Previous submitted .zip for minimal-surface diff & regression check")
     parser.add_argument("--allowed-files", nargs="*", help="Explicit relative file paths allowed to change")
-    parser.add_argument("--allow-frozen-edits", action="store_true", help="Unlock frozen trajectory glob check if explicitly required")
+    parser.add_argument("--allow-frozen-edits", action="store_true", help="Unlock frozen trajectory/reward check if explicitly required")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory to store verification artifacts")
     args = parser.parse_args(argv)
 

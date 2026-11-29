@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resilient wrapper around `lark-cli` with DPoP race retry and safe file helpers."""
+"""Resilient wrapper around `lark-cli` with DPoP race retry, safe archive extraction, and atomic JSON helpers."""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,10 @@ import shutil
 import subprocess
 import time
 from typing import Any
+import zipfile
+
+MAX_EXTRACT_FILES = 200_000
+MAX_EXTRACT_BYTES = 55 * 1024**3
 
 
 def find_lark_bin() -> str | None:
@@ -25,6 +29,39 @@ def find_lark_bin() -> str | None:
     return None
 
 
+def safe_extract_zip(zip_path: Path, dest: Path) -> None:
+    """Safely extract zip blocking Zip-Slip (`..`), absolute paths, backslashes, symlinks, and zip bombs."""
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_EXTRACT_FILES:
+            raise ValueError(f"Zip archive exceeds max entry limit ({MAX_EXTRACT_FILES}): {zip_path}")
+        for info in infos:
+            name = info.filename
+            if "\\" in name:
+                raise ValueError(f"Unsafe backslash in zip entry: {name!r}")
+            rel = Path(name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Zip-Slip path traversal blocked: {name!r}")
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise ValueError(f"Unsafe symlink inside zip archive blocked: {name!r}")
+            target = (dest_resolved / rel).resolve()
+            if target != dest_resolved and not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Zip-Slip target escape blocked: {name!r}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total_bytes += info.file_size
+            if total_bytes > MAX_EXTRACT_BYTES:
+                raise ValueError(f"Zip unpacked size exceeds safety limit: {zip_path}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
 def run_lark_json(
     args: list[str],
     *,
@@ -32,7 +69,7 @@ def run_lark_json(
     timeout: int = 120,
     pause_base: float = 1.8,
 ) -> dict[str, Any]:
-    """Invoke `lark-cli <args>` and parse JSON response with retry on 800030104 DPoP race."""
+    """Invoke `lark-cli <args>` and parse JSON response with retry on transient 800030104 / rate limits."""
     lark = find_lark_bin()
     if not lark:
         return {
@@ -61,7 +98,7 @@ def run_lark_json(
         out = (proc.stdout or "").strip()
         err = (proc.stderr or "").strip()
 
-        # Always try parsing valid JSON output first — never match error substrings against user cell contents!
+        # Parse JSON first — never match transient error keywords against valid returned cell values!
         if out:
             brace_idx = out.find("{")
             if brace_idx >= 0:
@@ -91,7 +128,6 @@ def run_lark_json(
         if proc.returncode == 0:
             return {"ok": True, "raw": out}
         last_err = (err or out or f"rc={proc.returncode}")[:500]
-        # Non-transient validation error -> don't spin all retries
         if "invalid_argument" in last_err or "permission" in last_err.lower():
             break
 

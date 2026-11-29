@@ -53,40 +53,62 @@ def _resolve_report_json(path: Path) -> Path | None:
 
 
 def _load_structured_report(path: Path) -> dict[str, Any]:
+    # Support reading report.json or feedback.md directly from a downloaded Feishu .zip attachment
+    if path.is_file() and zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+            json_cands = [n for n in names if Path(n).name == "report.json"]
+            if json_cands:
+                obj = json.loads(zf.read(json_cands[0]).decode("utf-8"))
+                return _parse_json_report_obj(obj, f"{path}::{json_cands[0]}")
+            md_cands = [
+                n for n in names if Path(n).name.endswith(".md") or Path(n).name.endswith(".txt")
+            ]
+            if md_cands:
+                raw_txt = zf.read(md_cands[0]).decode("utf-8", errors="replace")
+                return _parse_text_report(raw_txt, f"{path}::{md_cands[0]}")
+
     rj = _resolve_report_json(path)
     if rj is not None:
         obj = json.loads(rj.read_text(encoding="utf-8"))
-        manifest = {
-            str(m["path"]): str(m["sha256"])
-            for m in (obj.get("source_manifest") or [])
-            if isinstance(m, dict) and m.get("path") and m.get("sha256")
-        }
-        check_results = {
-            str(c["id"]): str(c.get("result") or c.get("status") or "")
-            for c in (obj.get("checks") or [])
-            if isinstance(c, dict) and c.get("id")
-        }
-        findings = list(obj.get("findings") or [])
-        for iss in obj.get("inspection_issues") or []:
-            if isinstance(iss, dict):
-                findings.append({**iss, "responsibility": iss.get("responsibility", "inspection")})
-        return {
-            "kind": "json_report",
-            "source_path": str(rj),
-            "version": obj.get("version"),
-            "decision": obj.get("decision") or obj.get("result"),
-            "check_results": check_results,
-            "findings": findings,
-            "manifest": manifest,
-        }
+        return _parse_json_report_obj(obj, str(rj))
 
-    # Fallback: Markdown or plain text feedback
     txt_file = path
     if path.is_dir():
         md_cands = [*path.rglob("*feedback*.md"), *path.rglob("report.md"), *path.rglob("*.txt")]
         if md_cands:
             txt_file = md_cands[0]
     raw_txt = txt_file.read_text(encoding="utf-8") if txt_file.is_file() else ""
+    return _parse_text_report(raw_txt, str(txt_file))
+
+
+def _parse_json_report_obj(obj: dict[str, Any], source_label: str) -> dict[str, Any]:
+    manifest = {
+        str(m["path"]): str(m["sha256"])
+        for m in (obj.get("source_manifest") or [])
+        if isinstance(m, dict) and m.get("path") and m.get("sha256")
+    }
+    check_results = {
+        str(c["id"]): str(c.get("result") or c.get("status") or "")
+        for c in (obj.get("checks") or [])
+        if isinstance(c, dict) and c.get("id")
+    }
+    findings = list(obj.get("findings") or [])
+    for iss in obj.get("inspection_issues") or []:
+        if isinstance(iss, dict):
+            findings.append({**iss, "responsibility": iss.get("responsibility", "inspection")})
+    return {
+        "kind": "json_report",
+        "source_path": source_label,
+        "version": obj.get("version"),
+        "decision": obj.get("decision") or obj.get("result"),
+        "check_results": check_results,
+        "findings": findings,
+        "manifest": manifest,
+    }
+
+
+def _parse_text_report(raw_txt: str, source_label: str) -> dict[str, Any]:
     parsed_findings: list[dict[str, Any]] = []
     for idx, line in enumerate(raw_txt.splitlines(), start=1):
         m = re.match(r"^\s*[-*]\s*([A-Z]+-?[A-Z0-9]+(?:\s*/\s*[A-Z]+-?[A-Z0-9]+)*)\s*[：:]\s*(.+)$", line)
@@ -117,7 +139,7 @@ def _load_structured_report(path: Path) -> dict[str, Any]:
         )
     return {
         "kind": "text_report",
-        "source_path": str(txt_file),
+        "source_path": source_label,
         "version": "text",
         "decision": "FAIL" if parsed_findings else "UNKNOWN",
         "check_results": {},

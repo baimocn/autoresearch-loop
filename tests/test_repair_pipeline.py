@@ -1,25 +1,37 @@
 #!/usr/bin/env python3
-"""Regression test suite for `autoresearch-loop` Delta Analyzer, Minimal-Fix Verifier, and Packager."""
+"""Comprehensive v4.1 regression test suite for `autoresearch-loop`."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+import zipfile
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from lark_client import safe_extract_zip
 from publish_submission import clean_pack_directory
 from report_delta import analyze_delta
 from verify_minimal_fix import verify_repair
 
 
-class TestRepairPipeline(unittest.TestCase):
-    def test_delta_regression_vs_carryover_vs_legacy_vs_platform(self) -> None:
+class TestRepairPipelineV41(unittest.TestCase):
+    def test_zip_slip_blocked_in_lark_client(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            evil = p / "evil_report.zip"
+            with zipfile.ZipFile(evil, "w") as zf:
+                zf.writestr("../../pwn.txt", "x")
+            with self.assertRaises(ValueError):
+                safe_extract_zip(evil, p / "out")
+
+    def test_delta_reads_raw_zip_report_and_classifies_4_categories(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             r1 = {
@@ -88,16 +100,19 @@ class TestRepairPipeline(unittest.TestCase):
                 ],
             }
             (p / "r1.json").write_text(json.dumps(r1), encoding="utf-8")
-            (p / "r2.json").write_text(json.dumps(r2), encoding="utf-8")
+            # Pack r2 directly into a raw Feishu-style .zip attachment!
+            r2_zip = p / "feishu_report_r2.zip"
+            with zipfile.ZipFile(r2_zip, "w") as zf:
+                zf.writestr("auto0340/report.json", json.dumps(r2))
 
-            res = analyze_delta(p / "r2.json", [p / "r1.json"])
+            res = analyze_delta(r2_zip, [p / "r1.json"])
             by_cid = {item["check_id"]: item["category"] for item in res["items"]}
             self.assertEqual(by_cid["QA11"], "REGRESSION_NEWLY_INTRODUCED")
             self.assertEqual(by_cid["H04"], "CARRYOVER_INCOMPLETE_FIX")
             self.assertEqual(by_cid["G03"], "NEWLY_EXPOSED_LEGACY")
             self.assertEqual(by_cid["H03"], "PLATFORM_OR_INSPECTION_FAULT")
 
-    def test_pack_and_minimal_fix_whitelist(self) -> None:
+    def test_pack_blocks_crlf_sets_exec_and_verify_blocks_frozen_edits(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             src = p / "src"
@@ -105,27 +120,38 @@ class TestRepairPipeline(unittest.TestCase):
             (ht / "environment").mkdir(parents=True)
             (ht / "tests").mkdir(parents=True)
             (ht / "solution").mkdir(parents=True)
+            (src / "expert_evidence" / "trial1").mkdir(parents=True)
+            (src / "expert_evidence" / "trial1" / "reward.json").write_text('{"reward": 0.4}', encoding="utf-8")
             (ht / "task.toml").write_text("[agent]\ntimeout_sec = 600\n[verifier]\ntimeout_sec = 300\n", encoding="utf-8")
             (ht / "instruction.md").write_text("# Task\nSolve `/workspace/solution/ans.py`.\n", encoding="utf-8")
             (ht / "environment" / "Dockerfile").write_text("FROM ubuntu:22.04\nCOPY starter/ /workspace/starter/\n", encoding="utf-8")
             (ht / "tests" / "test.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\nrm -f /logs/verifier/reward.json\npython3 /tests/g.py\n", encoding="utf-8")
             (ht / "tests" / "g.py").write_text("import json, math, pathlib\nassert pathlib.Path('/workspace/solution/ans.py').is_file()\ns=0.5\nassert math.isfinite(s)\nopen('/logs/verifier/reward.json','w').write(json.dumps({'reward':s}))\n", encoding="utf-8")
-            (ht / "solution" / "solve.sh").write_text("#!/usr/bin/env bash\necho 'x=1' > /workspace/solution/ans.py\n", encoding="utf-8")
+            solve_sh = ht / "solution" / "solve.sh"
+            solve_sh.write_text("#!/usr/bin/env bash\necho 'x=1' > /workspace/solution/ans.py\n", encoding="utf-8")
+            os.chmod(solve_sh, 0o644)  # non-executable -> pack must auto chmod +x
 
             v1_zip = p / "task-v1.zip"
             pack_info = clean_pack_directory(src, v1_zip)
             self.assertTrue(pack_info["ok"])
+            self.assertTrue(bool(solve_sh.stat().st_mode & 0o111))
 
-            # Modify an unapproved file -> verify_repair must block!
-            (ht / "instruction.md").write_text("# Changed unexpectedly\n", encoding="utf-8")
-            bad_res = verify_repair(
+            # Tamper with frozen expert_evidence reward.json -> verify_repair must block!
+            (src / "expert_evidence" / "trial1" / "reward.json").write_text('{"reward": 0.9}', encoding="utf-8")
+            bad_frozen = verify_repair(
                 candidate=src,
                 prev_bundle=v1_zip,
-                allowed_files=["workspace/harbor_task/tests/g.py"],
+                allowed_files=None,
                 allow_frozen_edits=False,
-                out_dir=p / "verify_bad",
+                out_dir=p / "verify_frozen",
             )
-            self.assertFalse(bad_res["passed"])
+            self.assertFalse(bad_frozen["passed"])
+            self.assertTrue(any("冻结" in i for i in bad_frozen["blocking_issues"]))
+
+            # Inject CRLF into solve.sh -> clean_pack_directory must abort!
+            solve_sh.write_bytes(b"#!/usr/bin/env bash\r\necho 'x=1'\r\n")
+            with self.assertRaises(SystemExit):
+                clean_pack_directory(src, p / "task-v2-bad.zip")
 
 
 if __name__ == "__main__":
