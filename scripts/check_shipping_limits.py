@@ -92,9 +92,16 @@ def dockerfiles(root: Path) -> list[Path]:
 def scan_no_snapshot(path: Path, root: Path, checks: list[dict]) -> None:
     rel = str(path.relative_to(root))
     for no, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        low = raw.lower()
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_part = raw.split("#", 1)[0]
+        low = code_part.lower()
         if "snapshot.ubuntu.com" in low:
             add(checks, "S-04", "fail", "使用了 Ubuntu 时间戳快照源（平台禁止）；改用离线依赖或发行版固定版本",
+                rel, no)
+        if "--mount=type=secret" in low:
+            add(checks, "S-15", "fail", "Dockerfile 使用 BuildKit secret 挂载（内场不注入自定义 secret，必报 not found）；改离线依赖",
                 rel, no)
         if re.search(r"\bapt(-get)?\s+install\b", low) and "=" not in low and "install -y" in low:
             add(checks, "S-06", "needs_manual", "apt 安装未固定版本；需提供版本锁定与离线闭包", rel, no)
@@ -108,15 +115,29 @@ def scan_no_snapshot(path: Path, root: Path, checks: list[dict]) -> None:
             add(checks, "S-10", "needs_manual", "构建期调用 nvidia-smi；需申报构建机 GPU 条件（装 CUDA 工具链本身不算）", rel, no)
         if "--platform" in low and "linux/amd64" not in low and "x86_64" not in low:
             add(checks, "S-11", "fail", "显式声明了非 linux/amd64 平台；目标架构为 x86_64", rel, no)
-        m = re.search(r"(?i)^\s*from\s+(\S+)", raw)
+        m = re.search(r"(?i)^\s*from\s+(\S+)", code_part)
         if m:
             ref = m.group(1)
             if "@sha256:" not in ref:
                 add(checks, "S-05", "needs_manual", f"基础镜像未固定 digest：{ref}", rel, no)
             if any(t in ref.lower() for t in ("arm64", "aarch64")):
                 add(checks, "S-11", "needs_manual", f"基础镜像可能只支持 ARM：{ref}", rel, no)
-        if re.search(r"(?i)^\s*(arg|env)\s+\S*(token|secret|password|api_key|access_key)", raw):
+        if re.search(r"(?i)^\s*(arg|env)\s+\S*(token|secret|password|api_key|access_key)", code_part):
             add(checks, "S-08", "fail", "Dockerfile 中声明了凭证类 ARG/ENV；不得把凭证写入交付内容", rel, no)
+
+
+def scan_task_toml_rules(root: Path, checks: list[dict]) -> None:
+    """《返修指引》rev 689 构建问题 7 & 8：唯一 task.toml 且禁止配置 docker_image。"""
+    tomls = sorted(p for p in root.rglob("task.toml") if p.is_file())
+    if len(tomls) > 1:
+        rels = [str(p.relative_to(root)) for p in tomls]
+        add(checks, "S-13", "fail", f"全包存在 {len(tomls)} 份 task.toml（{rels}）；平台 prepare 要求唯一 workspace/harbor_task/task.toml")
+    for tp in tomls:
+        rel = str(tp.relative_to(root))
+        for no, raw in enumerate(tp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            code = raw.split("#", 1)[0].strip()
+            if re.match(r"^docker_image\s*=", code):
+                add(checks, "S-14", "fail", "task.toml 禁止配置 docker_image（内网访问 registry 会失败），须以 Dockerfile 为准", rel, no)
 
 
 def scan_compose(root: Path, checks: list[dict]) -> None:
@@ -192,6 +213,7 @@ def main() -> int:
         add(checks, "S-04", "needs_manual", "未找到 Dockerfile；无法核对快照源与构建约定")
     for df in dfs:
         scan_no_snapshot(df, root, checks)
+    scan_task_toml_rules(root, checks)
     scan_compose(root, checks)
     scan_secrets(root, checks)
 

@@ -274,11 +274,15 @@ def _validate_shards(qa_dir: Path, decision: str) -> list[dict]:
 
 
 LEGACY_GATE_KEYS = ("platform_rules", "delivery_contract", "execution_path")
-OPTIONAL_GATE_KEYS = ("shipping_limits", "honest_candidate", "return_contracts")
+OPTIONAL_GATE_KEYS = ("shipping_limits", "gate30_leads", "check_align", "honest_candidate", "return_contracts")
 
 
 def _gate_passed(obj: dict) -> bool | None:
     """从门禁产物里读二态结论；读不出返回 None（不许当作通过）。"""
+    schema = str(obj.get("schema", ""))
+    if schema.startswith("aeqa-worklist/"):
+        safety = obj.get("safety_issues")
+        return isinstance(safety, list) and len(safety) == 0
     for key in ("passed", "ok", "pass"):
         if isinstance(obj.get(key), bool):
             return obj[key]
@@ -291,21 +295,26 @@ def _gate_passed(obj: dict) -> bool | None:
 
 
 def _validate_mechanical(verdict: dict, qa_dir: Path) -> tuple[bool | None, bool | None]:
-    """v2.7 唯一机械入口是 current_standard_gate；旧三件套仅作兼容。
+    """v3.3 首选 worklist（extract_worklist.py 确定性切片）；兼容 v2.7 current_standard_gate 与旧三件套。
 
     返回 (gate_passed, shipping_ok)，None 表示没有该产物。
     """
     mc = verdict.get("mechanical_checks")
     if not isinstance(mc, dict):
-        die("verdict 缺少 mechanical_checks（current_standard_gate 的产物路径）")
+        die("verdict 缺少 mechanical_checks（worklist 或 current_standard_gate 的产物路径）")
 
     paths: dict[str, Path] = {}
-    if "current_standard_gate" in mc:
+    primary_key: str | None = None
+    if "worklist" in mc:
+        keys = ["worklist"]
+        primary_key = "worklist"
+    elif "current_standard_gate" in mc:
         keys = ["current_standard_gate"]
+        primary_key = "current_standard_gate"
     elif all(k in mc for k in LEGACY_GATE_KEYS):
         keys = list(LEGACY_GATE_KEYS)
     else:
-        die("mechanical_checks 必须提供 current_standard_gate；"
+        die("mechanical_checks 必须提供 worklist（v3.3）或 current_standard_gate（v2.7）；"
             "旧三件套（platform_rules/delivery_contract/execution_path）仅作兼容")
     for key in keys:
         value = mc.get(key)
@@ -328,11 +337,11 @@ def _validate_mechanical(verdict: dict, qa_dir: Path) -> tuple[bool | None, bool
         paths[key] = p
 
     gate_passed: bool | None = None
-    if "current_standard_gate" in paths:
-        gate = _load_json(paths["current_standard_gate"], "current_standard_gate")
+    if primary_key and primary_key in paths:
+        gate = _load_json(paths[primary_key], primary_key)
         gate_passed = _gate_passed(gate)
         if gate_passed is None:
-            die("current_standard_gate 产物里没有可判的二态结论（passed/ok/decision）")
+            die(f"{primary_key} 产物里没有可判的有效结论或 schema")
 
     shipping_ok: bool | None = None
     if "shipping_limits" in paths:
@@ -522,25 +531,35 @@ def cmd_gate(args: argparse.Namespace) -> None:
     gates.mkdir(parents=True, exist_ok=True)
 
     skill = Path(args.skill_dir or st["skill_dir"]).resolve()
-    gate_py = skill / "scripts" / "current_standard_gate.py"
+    worklist_py = skill / "scripts" / "extract_worklist.py"
+    gate30_py = skill / "scripts" / "gate30.py"
+    legacy_gate_py = skill / "scripts" / "current_standard_gate.py"
     shipping_py = Path(__file__).resolve().parent / "scripts" / "check_shipping_limits.py"
     task_root = Path(args.task_root).resolve()
     extracted = Path(args.extracted).resolve() if args.extracted else qa_dir / "workspace" / "extracted"
 
-    if not gate_py.is_file():
-        die(f"找不到 skill 门禁脚本：{gate_py}（用 --skill-dir 或 AUTORESEARCH_QA_SKILL 指定）")
+    if not worklist_py.is_file() and not legacy_gate_py.is_file():
+        die(f"找不到 skill 切片/门禁脚本：{worklist_py}（用 --skill-dir 或 AUTORESEARCH_QA_SKILL 指定）")
     if not task_root.is_dir():
         die(f"--task-root 不是目录：{task_root}")
 
-    runs = [
-        ("current_standard_gate", [sys.executable, "-B", str(gate_py),
-                                   "--root", str(task_root),
-                                   "--out", str(gates / "current-standard.json")]),
-        ("shipping_limits", [sys.executable, "-B", str(shipping_py),
-                             "--input", st["input_zip"],
-                             "--root", str(extracted),
-                             "--out", str(gates / "shipping-limits.json")]),
-    ]
+    runs: list[tuple[str, list[str]]] = []
+    if worklist_py.is_file():
+        runs.append(("worklist", [sys.executable, "-I", str(worklist_py),
+                                  "--zip", st["input_zip"],
+                                  "--out-dir", str(gates / "worklist")]))
+        if gate30_py.is_file() and extracted.is_dir():
+            runs.append(("gate30_leads", [sys.executable, "-I", str(gate30_py),
+                                          "--root", str(extracted), "--auto-profile",
+                                          "--out", str(gates / "gate30-leads.json")]))
+    else:
+        runs.append(("current_standard_gate", [sys.executable, "-B", str(legacy_gate_py),
+                                               "--root", str(task_root),
+                                               "--out", str(gates / "current-standard.json")]))
+    runs.append(("shipping_limits", [sys.executable, "-B", str(shipping_py),
+                                     "--input", st["input_zip"],
+                                     "--root", str(extracted),
+                                     "--out", str(gates / "shipping-limits.json")]))
     failed = 0
     for label, cmd in runs:
         try:

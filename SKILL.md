@@ -68,7 +68,8 @@ qa --(同一组 blocking 连续两轮不变)--> stopped
 
 ## 检查口径
 
-- 机械：`adversarial-engineering-qa/scripts/current_standard_gate.py`（v2.7 唯一入口，二态）+ 本仓库 `scripts/check_shipping_limits.py`（体积、快照源、digest、apt 版本、凭证、chmod 777、构建期 GPU、amd64、Compose）。
+- 机械切片与格式校验：`adversarial-engineering-qa/scripts/extract_worklist.py`（v3.3 确定性导出 `V_public`/`T_trusted`/双向契约/多副本/归因/平台预检五份工作单，兼容旧 `current_standard_gate`）+ `scripts/check_align.py`（官方 90 项 `check_id` 与 13 `rule` 强校验）+ 本仓库 `scripts/check_shipping_limits.py`（体积、快照源、digest、apt 版本、凭证、BuildKit secret、唯一 `task.toml`、禁 `docker_image`、构建期 GPU、amd64、Compose）。
+- 原子决策判读：QA 负责人与分片审阅员按 `adversarial-engineering-qa/references/08-原子决策树.md` 与 `09-平台最新政策与终检口径.md` 逐项回答 Yes/No（严禁跳过 `V_public` 误报公开镜像限制，严禁把 L0 实锤缺陷降级成建议）。
 - 五类终检问题：难度过低、难度过高/无高分合法解（`[0.15, 0.8]`）、失败写成普通 0、Verifier 预算失配、评分门/合同与防作弊。
 - 交付合同：`solution/solve.sh` Oracle 入口、依赖锁全、正式 reward 二选一、候选 hard gate −10。
 - 平台侧故障与专家侧缺陷分开记（`responsible`），平台项不计 blocking。

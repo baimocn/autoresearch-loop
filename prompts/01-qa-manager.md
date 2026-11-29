@@ -43,15 +43,16 @@
 python loopctl.py gate --task-root "<TASK>"
 ```
 
-等价于手工跑下面两条（`gate` 子命令就是把它们写进 `{{QA_DIR}}/gates/`）：
+等价于自动跑 `adversarial-engineering-qa` v3.3 机械切片器与本仓库交付红线检查（写进 `{{QA_DIR}}/gates/`）：
 
 ```
-python {{SKILL_DIR}}/scripts/current_standard_gate.py --root "<TASK>" --out "{{QA_DIR}}/gates/current-standard.json"
+python -I {{SKILL_DIR}}/scripts/extract_worklist.py --zip "{{INPUT_ZIP}}" --out-dir "{{QA_DIR}}/gates/worklist"
 python {{ROOT}}/scripts/check_shipping_limits.py --input "{{INPUT_ZIP}}" --root "{{QA_DIR}}/workspace/extracted" --out "{{QA_DIR}}/gates/shipping-limits.json"
 ```
 
-- `current_standard_gate.py` 是 v2.7 唯一机械入口，输出二态结论；`--help` 里还有 `--profile`、`--rule-catalog`。
-- `check_shipping_limits.py` 判：包体/解压体积、Ubuntu 快照源、基础镜像 digest、apt 版本、凭证泄漏、chmod 777、构建期 GPU、linux/amd64、Compose。`fail` 项会直接否掉 PASS；`needs_manual` 项必须进 verdict 的 `residual_risks` 或 `platform_scope`。
+- `extract_worklist.py` 产出 `gates/worklist/worklist.json` 与 `00..04-*.md` 五份确定性工作单（含候选可见集 `V_public`、剔除单测后的活跃评分链 `T_trusted`、公开同构代码自动豁免后的残余拒绝谓词 `Rxx`、单位口径对、多副本差值、异常归因清单及《返修指引》rev 689 16 项扫描）。
+- 分片审阅必须严格遵循 `{{SKILL_DIR}}/references/08-原子决策树.md` 与 `09-平台最新政策与终检口径.md`（判「超额」前必查 `V_public_code`；实锤阻断项由 `DT-5` 锁死，严禁降级为建议）。
+- `check_shipping_limits.py` 判：包体/解压体积、Ubuntu 快照源、基础镜像 digest、apt 版本、凭证泄漏、BuildKit secret、唯一 `task.toml`、禁 `docker_image`、构建期 GPU、linux/amd64、Compose。`fail` 项会直接否掉 PASS；`needs_manual` 项必须进 verdict 的 `residual_risks` 或 `platform_scope`。
 
 门禁返回值是**结论不是故障**：`rc != 0` 也要把 JSON 留下并在 verdict 里体现。若脚本缺失或跑不起来，写 `status=blocked`，不要伪造门禁产物 — `record-qa` 会检查文件是否存在。
 
@@ -125,7 +126,7 @@ python {{SKILL_DIR}}/scripts/build_review_worklist.py --evidence-dir "{{QA_DIR}}
      "class": "failure_as_zero", "responsible": "expert"}
   ],
   "mechanical_checks": {
-    "current_standard_gate": "gates/current-standard.json",
+    "worklist": "gates/worklist/worklist.json",
     "shipping_limits": "gates/shipping-limits.json"
   },
   "failure_classes": {"difficulty_low": 0, "difficulty_high": 1, "failure_as_zero": 2,

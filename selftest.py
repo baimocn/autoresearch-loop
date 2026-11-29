@@ -230,7 +230,30 @@ def main() -> int:
         if r.returncode != 1:
             raise AssertionError(f"tamper should fail verify: {r.stdout}\n{r.stderr}")
 
-    print("selftest: PASS (qa -> repair -> qa -> done; 11 negative paths)")
+        # 路径 12：v3.3 worklist 切片产物支撑 PASS 闭环，且 safety_issues 非空时拒绝 PASS
+        root, st = fresh_loop(tmp, "demo13", v1)
+        qa_w = make_qa(root, 1, st["input_sha256"], "PASS", write_gate=False)
+        write_json(qa_w / "gates/worklist/worklist.json", {"schema": "aeqa-worklist/3.3", "safety_issues": []})
+        v_obj = json.loads((qa_w / "verdict.json").read_text(encoding="utf-8"))
+        v_obj["mechanical_checks"]["worklist"] = "gates/worklist/worklist.json"
+        write_json(qa_w / "verdict.json", v_obj)
+        ok(run("record-qa", "--root", str(root), "--verdict", str(qa_w / "verdict.json"),
+               "--handoff", str(qa_w / "handoff.json")))
+        assert state(root)["phase"] == "done"
+
+        root, st = fresh_loop(tmp, "demo14", v1)
+        qa_bad_w = make_qa(root, 1, st["input_sha256"], "PASS", write_gate=False)
+        write_json(qa_bad_w / "gates/worklist/worklist.json", {
+            "schema": "aeqa-worklist/3.3",
+            "safety_issues": [{"type": "symlink_in_zip", "path": "evil"}],
+        })
+        v_bad = json.loads((qa_bad_w / "verdict.json").read_text(encoding="utf-8"))
+        v_bad["mechanical_checks"]["worklist"] = "gates/worklist/worklist.json"
+        write_json(qa_bad_w / "verdict.json", v_bad)
+        rejected(run("record-qa", "--root", str(root), "--verdict", str(qa_bad_w / "verdict.json"),
+                     "--handoff", str(qa_bad_w / "handoff.json")), "判定 FAIL")
+
+    print("selftest: PASS (qa -> repair -> qa -> done + v3.3 worklist; 12 negative paths)")
     return 0
 
 
