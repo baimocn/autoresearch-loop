@@ -102,6 +102,13 @@ def _parse_json_report_obj(obj: dict[str, Any], source_label: str) -> dict[str, 
         "source_path": source_label,
         "version": obj.get("version"),
         "decision": obj.get("decision") or obj.get("result"),
+        "timestamp": (
+            obj.get("generated_at")
+            or obj.get("timestamp")
+            or (obj.get("review_job") or {}).get("finished_at")
+            or (obj.get("review_job") or {}).get("created_at")
+            or (obj.get("provenance") or {}).get("generated_at")
+        ),
         "check_results": check_results,
         "findings": findings,
         "manifest": manifest,
@@ -163,14 +170,35 @@ def _is_platform_fault(finding: dict[str, Any]) -> bool:
     return False
 
 
+def _sort_key_for_prior(path: Path, loaded: dict[str, Any], orig_idx: int) -> tuple[int, float, int]:
+    """Derive a chronological sort key (priority, epoch_or_rank, orig_idx) for a prior report.
+    Prefers explicit ISO timestamp inside JSON report; falls back to file mtime."""
+    ts_raw = loaded.get("timestamp")
+    if isinstance(ts_raw, str) and ts_raw.strip():
+        try:
+            iso = ts_raw.strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso)
+            return (0, dt.timestamp(), orig_idx)
+        except Exception:
+            pass
+    try:
+        return (1, path.stat().st_mtime, orig_idx)
+    except OSError:
+        return (2, float(orig_idx), orig_idx)
+
+
 def analyze_delta(
     current_path: Path,
     prior_paths: list[Path],
     prev_zip: Path | None = None,
     curr_zip: Path | None = None,
+    preserve_order: bool = False,
 ) -> dict[str, Any]:
     curr = _load_structured_report(current_path)
-    priors = [_load_structured_report(p) for p in prior_paths]
+    loaded_priors = [(p, _load_structured_report(p), i) for i, p in enumerate(prior_paths)]
+    if not preserve_order and len(loaded_priors) > 1:
+        loaded_priors.sort(key=lambda item: _sort_key_for_prior(item[0], item[1], item[2]))
+    priors = [item[1] for item in loaded_priors]
     latest_prior = priors[-1] if priors else None
 
     prev_manifest = (latest_prior["manifest"] if latest_prior and latest_prior["manifest"] else None) or _zip_manifest(prev_zip)
@@ -328,13 +356,20 @@ def render_delta_md(result: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path, help="New report.json, report dir, or feedback.md")
-    parser.add_argument("--prior", nargs="*", type=Path, default=[], help="Prior round report paths in chronological order")
+    parser.add_argument("--prior", nargs="*", type=Path, default=[], help="Prior round report paths (auto-sorted chronologically unless --preserve-order)")
+    parser.add_argument("--preserve-order", action="store_true", help="Keep exact caller-supplied --prior order without timestamp sorting")
     parser.add_argument("--prev-zip", type=Path, help="Optional prior submitted .zip if report lacks source_manifest")
     parser.add_argument("--curr-zip", type=Path, help="Optional current submitted .zip if report lacks source_manifest")
     parser.add_argument("--out-dir", type=Path, help="Optional output directory for delta_analysis.{json,md}")
     args = parser.parse_args(argv)
 
-    res = analyze_delta(args.current, args.prior, prev_zip=args.prev_zip, curr_zip=args.curr_zip)
+    res = analyze_delta(
+        args.current,
+        args.prior,
+        prev_zip=args.prev_zip,
+        curr_zip=args.curr_zip,
+        preserve_order=args.preserve_order,
+    )
     md = render_delta_md(res)
     if args.out_dir:
         out = args.out_dir.expanduser().resolve()

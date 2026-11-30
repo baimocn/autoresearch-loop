@@ -153,6 +153,42 @@ class TestRepairPipelineV41(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 clean_pack_directory(src, p / "task-v2-bad.zip")
 
+    def test_delta_auto_sorts_out_of_order_prior_reports_by_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            r_old = {
+                "version": "0.5.6-current.1",
+                "generated_at": "2026-11-26T10:00:00Z",
+                "decision": "FAIL",
+                "checks": [{"id": "QA11", "result": "不通过"}],
+                "findings": [{"check_id": "QA11", "rule": "task_contract", "reason": "old"}],
+                "source_manifest": [{"path": "a.py", "sha256": "111"}],
+            }
+            r_mid = {
+                "version": "0.5.6-current.1",
+                "generated_at": "2026-11-27T10:00:00Z",
+                "decision": "FAIL",
+                "checks": [{"id": "QA11", "result": "通过"}],
+                "findings": [],
+                "source_manifest": [{"path": "a.py", "sha256": "222"}],
+            }
+            r_cur = {
+                "version": "0.5.6-current.1",
+                "generated_at": "2026-11-28T10:00:00Z",
+                "decision": "FAIL",
+                "checks": [{"id": "QA11", "result": "不通过"}],
+                "findings": [{"check_id": "QA11", "rule": "task_contract", "reason": "regressed", "evidence": ["a.py:1"]}],
+                "source_manifest": [{"path": "a.py", "sha256": "333"}],
+            }
+            (p / "r_old.json").write_text(json.dumps(r_old), encoding="utf-8")
+            (p / "r_mid.json").write_text(json.dumps(r_mid), encoding="utf-8")
+            (p / "r_cur.json").write_text(json.dumps(r_cur), encoding="utf-8")
+
+            # Deliberately pass priors in WRONG order [r_mid, r_old]: auto-sort must pick r_mid as latest prior!
+            res = analyze_delta(p / "r_cur.json", [p / "r_mid.json", p / "r_old.json"])
+            self.assertTrue(res["prior_reports"][-1].endswith("r_mid.json"))
+            self.assertEqual(res["items"][0]["category"], "REGRESSION_NEWLY_INTRODUCED")
+
 
 if __name__ == "__main__":
     unittest.main()
