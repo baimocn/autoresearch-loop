@@ -1,9 +1,9 @@
 ---
 name: autoresearch-loop
-description: AutoResearch 题包飞书自适应盯盘告警与四步闭环返修 Skill（v4.1 生产加固版）。任何人接手即可自动检测并支持在对话内一键扫码绑定个人飞书账号，由模型智能解析飞书文档定位提交表并部署静默后台告警监测（支持新领题目自动同步）；一旦质检或终检变动立即向模型对话框告警，并执行「1.多轮对比定性新引入回归 -> 2.最优最小可行面修复 -> 3.内外层硬闸门重验 -> 4.洁净打包上传并标记返修完成」闭环。
+description: AutoResearch 题包飞书自适应盯盘告警与四步闭环返修 Skill（v4.3 生产加固版）。任何人接手即可自动检测并支持在对话内一键扫码绑定个人飞书账号，由模型智能解析飞书文档定位提交表并部署静默后台告警监测（支持新领题目自动同步）；一旦质检或终检变动立即向模型对话框告警，并执行「1.多轮对比（历史报告自动时序排序）定性新引入回归 -> 2.最优最小可行面修复 -> 3.内外层双轨硬闸门重验 -> 4.洁净打包上传并标记返修完成」闭环。
 ---
 
-# AutoResearch 飞书自适应盯盘与四步闭环返修（v4.1）
+# AutoResearch 飞书自适应盯盘与四步闭环返修（v4.3）
 
 本 Skill 专职负责**题包提交后的飞书全生命周期盯盘、实时告警与精准返修闭环**（未提交题包的交付前深度自检与多包编排由姊妹 Skill `adversarial-engineering-qa` 提供底层闸门支撑，并在本 Skill 的验证环节自动联动调用）。
 
@@ -82,7 +82,7 @@ python3 "<LOOP_SKILL_DIR>/scripts/report_delta.py" \
   --curr-zip /path/to/curr_submitted.zip \
   --out-dir ./reports/_delta_current
 ```
-*(原生支持直接传入未解压的飞书 `.zip` 报告附件、已解压目录或 `report.json`)*
+*(原生支持直接传入未解压的飞书 `.zip` 报告附件、已解压目录或 `report.json`；多份 `--prior` 历史报告默认按内嵌时间戳/mtime 自动升序重排，如需按传入顺序请显式附加 `--preserve-order`)*
 - 审阅四象限定性结果：🔴 `REGRESSION_NEWLY_INTRODUCED`（上轮改动新引入回归）｜🟠 `CARRYOVER_INCOMPLETE_FIX`（前轮未修透/副本遗漏）｜🟡 `NEWLY_EXPOSED_LEGACY`（评审深挖存量项）｜🔵 `PLATFORM_OR_INSPECTION_FAULT`（平台侧故障，**严禁盲目改包**）。
 
 #### Step 2 · 实施最优的最小可行面修复（Minimal Viable Surface）
