@@ -206,7 +206,26 @@ def verify_repair(
                 for p in all_touched:
                     if _is_frozen_evidence_path(p):
                         issues.append(f"触碰了冻结历史轨迹或原始分数文件（严禁篡改原始运行证据）: `{p}`")
+
+            # Detect whole-file CRLF <-> LF flip noise on non-shell / non-Dockerfile modified files
+            line_ending_warnings: list[str] = []
+            if prev_root is not None:
+                for p in modified:
+                    fp_new = cand_root / p
+                    fp_old = prev_root / p
+                    if fp_new.suffix.lower() in {".sh", ".bash"} or fp_new.name == "Dockerfile":
+                        continue
+                    if fp_new.is_file() and fp_old.is_file() and fp_new.stat().st_size < 2_000_000:
+                        b_old = fp_old.read_bytes()
+                        b_new = fp_new.read_bytes()
+                        if b"\x00" not in b_new and (b"\r\n" in b_old) != (b"\r\n" in b_new):
+                            old_le = "CRLF" if b"\r\n" in b_old else "LF"
+                            new_le = "CRLF" if b"\r\n" in b_new else "LF"
+                            line_ending_warnings.append(
+                                f"{p}: 整文件行尾由 {old_le} 翻转为 {new_le}，会产生全篇 diff 噪音（建议保留原文件行尾）"
+                            )
         else:
+            line_ending_warnings = []
             all_touched = sorted(p for p in cand_hashes if p.startswith("workspace/harbor_task/"))
 
         # 3. Syntax & CRLF check on all touched + active harbor_task scripts
@@ -310,6 +329,7 @@ def verify_repair(
                 "added": added,
                 "removed": removed,
                 "total_touched": len(modified) + len(added) + len(removed),
+                "line_ending_warnings": line_ending_warnings,
             },
             "qa_gates": gate_summary,
             "local_preqa_receipt": preqa_summary,

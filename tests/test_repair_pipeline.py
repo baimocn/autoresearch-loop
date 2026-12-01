@@ -583,6 +583,76 @@ class TestRepairPipelineV41(unittest.TestCase):
                 )
                 self.assertEqual(rc, 3)
 
+    def test_v451_delta_primary_file_vs_legacy_and_crlf_flip_warning(self) -> None:
+        """v4.5.1: Verify report_delta does not misclassify untouched primary file / missing manifest as new regression,
+        and verify_repair warns on accidental CRLF <-> LF flip on non-shell text files."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            r1 = {
+                "version": "0.5.6-current.2",
+                "decision": "FAIL",
+                "checks": [{"id": "QA11", "result": "通过"}, {"id": "H04", "result": "不通过"}],
+                "findings": [{"check_id": "H04", "reason": "old issue", "evidence": ["workspace/harbor_task/tests/grader.py:1"]}],
+                "source_manifest": [
+                    {"path": "workspace/harbor_task/environment/starter/evaluate.py", "sha256": "unchanged_sha"},
+                    {"path": "workspace/harbor_task/tests/grader.py", "sha256": "old_grader"},
+                ],
+            }
+            r2 = {
+                "version": "0.5.6-current.2",
+                "decision": "FAIL",
+                "checks": [{"id": "QA11", "result": "不通过"}],
+                "findings": [
+                    {
+                        "check_id": "QA11",
+                        "reason": "environment/starter/evaluate.py:87 missing seq_len vs tests/grader.py:20",
+                        "evidence": [
+                            "workspace/harbor_task/environment/starter/evaluate.py:87",
+                            "workspace/harbor_task/tests/grader.py:20",
+                        ],
+                    }
+                ],
+                "source_manifest": [
+                    {"path": "workspace/harbor_task/environment/starter/evaluate.py", "sha256": "unchanged_sha"},
+                    {"path": "workspace/harbor_task/tests/grader.py", "sha256": "new_grader"},
+                ],
+            }
+            (p / "r1.json").write_text(json.dumps(r1), encoding="utf-8")
+            (p / "r2.json").write_text(json.dumps(r2), encoding="utf-8")
+            res = analyze_delta(p / "r2.json", [p / "r1.json"])
+            self.assertEqual(res["items"][0]["category"], "NEWLY_EXPOSED_LEGACY")
+
+            # Missing manifest case must also default to NEWLY_EXPOSED_LEGACY rather than false regression
+            r1_no_m = {k: v for k, v in r1.items() if k != "source_manifest"}
+            r2_no_m = {k: v for k, v in r2.items() if k != "source_manifest"}
+            (p / "r1_nom.json").write_text(json.dumps(r1_no_m), encoding="utf-8")
+            (p / "r2_nom.json").write_text(json.dumps(r2_no_m), encoding="utf-8")
+            res_nom = analyze_delta(p / "r2_nom.json", [p / "r1_nom.json"])
+            self.assertEqual(res_nom["items"][0]["category"], "NEWLY_EXPOSED_LEGACY")
+
+            # CRLF -> LF flip warning check in verify_repair
+            prev_dir = p / "prev"
+            cand_dir = p / "cand"
+            for d, nl in [(prev_dir, "\r\n"), (cand_dir, "\n")]:
+                ht = d / "workspace" / "harbor_task"
+                (ht / "solution").mkdir(parents=True)
+                (ht / "tests").mkdir(parents=True)
+                (ht / "task.toml").write_text('[task]\nname = "org/demo"\n', encoding="utf-8")
+                (ht / "instruction.md").write_bytes(f"# Title{nl}Body line{nl}".encode("utf-8"))
+                (ht / "solution" / "solve.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+                (ht / "tests" / "test.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            prev_zip = p / "prev.zip"
+            clean_pack_directory(prev_dir, prev_zip)
+            vres = verify_repair(
+                candidate=cand_dir,
+                prev_bundle=prev_zip,
+                allowed_files=["workspace/harbor_task/instruction.md"],
+                allow_frozen_edits=False,
+                out_dir=p / "vout",
+            )
+            self.assertEqual(len(vres["diff"]["line_ending_warnings"]), 1)
+            self.assertIn("CRLF 翻转为 LF", vres["diff"]["line_ending_warnings"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

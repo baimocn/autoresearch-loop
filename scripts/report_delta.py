@@ -280,6 +280,13 @@ def analyze_delta(
         ev_files = list(dict.fromkeys(_strip_ref_pos(e) for e in ev_list if _strip_ref_pos(e)))
         touched_ev = [ef for ef in ev_files if ef in changed_files]
 
+        # Identify whether reason explicitly names a primary defective implementation file (first path-like token in reason)
+        m_primary = re.match(r"^\s*`?((?:workspace/harbor_task/)?[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)", reason_str)
+        primary_rel = ""
+        if m_primary:
+            raw_prim = m_primary.group(1).lstrip("./")
+            primary_rel = raw_prim if raw_prim.startswith("workspace/") or "/" not in raw_prim else f"workspace/harbor_task/{raw_prim}"
+
         if _is_platform_fault(f):
             cat = "PLATFORM_OR_INSPECTION_FAULT"
             rationale = "责任归属为平台/质检端或属基础设施瞬态异常，严禁盲目改动已合规模板破坏基线。"
@@ -293,18 +300,24 @@ def analyze_delta(
                 f"上一轮检查项 `{','.join(hit_prior)}` 即为未通过；"
                 + (f"虽修改了 {touched_ev} 但问题仍未彻底消除或遗漏了关联副本。" if touched_ev else "关联证据文件在上轮返修中未被触达。")
             )
-        elif touched_ev or (not prev_manifest and not any(c in all_historical_failed_checks for c in agg_cids)):
-            if prev_manifest and not touched_ev and ev_files:
+        elif not prev_manifest:
+            cat = "NEWLY_EXPOSED_LEGACY"
+            rationale = (
+                f"上一轮 `{cid}` 未报错；未提供上轮题包清单（`--prev-zip`），无法证实所涉文件在上轮发生变动，按新暴露存量项归类。"
+            )
+        elif touched_ev:
+            if primary_rel and primary_rel in prev_manifest and primary_rel not in changed_files:
                 cat = "NEWLY_EXPOSED_LEGACY"
-                rationale = f"上一轮 `{cid}` 未报错，且证据文件 {ev_files} 的 SHA-256 与上一轮完全一致（属评审深挖或规则升级新暴露存量项）。"
+                rationale = (
+                    f"上一轮 `{cid}` 未报错；虽然关联参照文件 {touched_ev} 在上轮有修改，"
+                    f"但报告首句指名的主缺陷文件 `{primary_rel}` 与上轮 SHA-256 完全一致（属前置阻断扫清后新暴露的存量双端漂移）。"
+                )
             else:
                 cat = "REGRESSION_NEWLY_INTRODUCED"
-                rationale = (
-                    f"上一轮 `{cid}` 通过，本轮首次失败，且证据指向的上轮改动文件 {touched_ev or ['(缺少manifest按新回归预警)']} 发生了变更！"
-                )
+                rationale = f"上一轮 `{cid}` 通过，本轮首次失败，且证据指向的上轮改动文件 {touched_ev} 发生了变更！"
         else:
             cat = "NEWLY_EXPOSED_LEGACY"
-            rationale = f"上一轮 `{cid}` 未报错，且所涉文件未在上轮修改集中，属深挖暴露的历史存量问题。"
+            rationale = f"上一轮 `{cid}` 未报错，且所涉文件 {ev_files} 未在上轮修改集中，属深挖暴露的历史存量问题。"
 
         counts[cat] += 1
         classified.append(
