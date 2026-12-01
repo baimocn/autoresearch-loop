@@ -473,6 +473,116 @@ class TestRepairPipelineV41(unittest.TestCase):
             rec_stale = preqa.verify_preqa_receipt(src, preqa_zip)
             self.assertFalse(rec_stale["valid"])
 
+    def test_v450_publish_pre_delete_readback_guard_exit_code_and_dockerignore_perms(self) -> None:
+        from unittest.mock import patch
+        import publish_submission as pub_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            src = p / "pkg"
+            ht = src / "workspace" / "harbor_task"
+            (ht / "environment").mkdir(parents=True)
+            (ht / "tests").mkdir(parents=True)
+            (ht / "solution").mkdir(parents=True)
+            (ht / "task.toml").write_text("[agent]\ntimeout_sec = 600\n[verifier]\ntimeout_sec = 300\n", encoding="utf-8")
+            (ht / "instruction.md").write_text("# Task\n", encoding="utf-8")
+            di = ht / "environment" / ".dockerignore"
+            di.write_text("__pycache__\n", encoding="utf-8")
+            os.chmod(di, 0o444)  # BuildKit-breaking 0444 -> clean_pack_directory must normalize to 0644!
+            sub_sh = ht / "environment" / "run.sh"
+            sub_sh.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            os.chmod(sub_sh, 0o644)  # nested .sh -> must be normalized to 0755!
+            (ht / "tests" / "test.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (ht / "solution" / "solve.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+            out_zip = p / "demo-v2.zip"
+            with patch.object(pub_mod.shutil, "which", return_value=None):
+                res_pack = clean_pack_directory(src, out_zip)
+            self.assertTrue(res_pack["ok"])
+            self.assertEqual(di.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(sub_sh.stat().st_mode & 0o777, 0o755)
+            with zipfile.ZipFile(out_zip) as zf:
+                di_mode = (zf.getinfo("workspace/harbor_task/environment/.dockerignore").external_attr >> 16) & 0o777
+                sh_mode = (zf.getinfo("workspace/harbor_task/environment/run.sh").external_attr >> 16) & 0o777
+                self.assertEqual(di_mode, 0o644)
+                self.assertEqual(sh_mode, 0o755)
+
+            # Set up mock watch_profile.json and simulate silent upload attachment miss (0823 incident!)
+            (p / ".watch").mkdir()
+            (p / ".watch" / "watch_profile.json").write_text(
+                json.dumps(
+                    {
+                        "base_token": "b1",
+                        "tables": [
+                            {
+                                "table_id": "t1",
+                                "table_name": "tbl",
+                                "records": {"rec1": "demo"},
+                                "roles": {"package_attachment_field": "完整提交包.zip", "repair_status_field": "返修状态"},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            calls: list[str] = []
+
+            def fake_lark_missing_new_att(args: list[str], **kwargs: object) -> dict[str, object]:
+                cmd_key = args[1]
+                calls.append(cmd_key)
+                if cmd_key == "+field-list":
+                    return {"ok": True, "data": {"fields": [{"name": "返修状态", "type": "select"}]}}
+                if cmd_key == "+record-get":
+                    # Upload claimed ok, but readback STILL only has old token (no demo-v2.zip)!
+                    return {
+                        "ok": True,
+                        "data": {
+                            "fields": ["完整提交包.zip", "返修状态"],
+                            "data": [[{"file_token": "old_tok", "name": "demo-v1.zip"}, []]],
+                        },
+                    }
+                if cmd_key == "+record-upload-attachment":
+                    return {"ok": True}
+                raise AssertionError(f"Should NOT reach {cmd_key} when Step A.1 readback fails!")
+
+            with patch.object(pub_mod, "run_lark_json", side_effect=fake_lark_missing_new_att), patch.object(
+                pub_mod, "find_lark_bin", return_value="/usr/bin/lark-cli"
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    pub_mod.publish_to_feishu(
+                        workspace=p,
+                        task_id="demo",
+                        zip_path=out_zip,
+                        repair_done_value="返修完成",
+                        user_authorized=True,
+                        emergency_bypass_preqa=True,
+                    )
+                self.assertIn("Step A.1", str(cm.exception))
+            self.assertNotIn("+record-remove-attachment", calls)
+            self.assertNotIn("+record-batch-update", calls)
+
+            # Also verify main() returns exit code 3 if final Step D verified_ok is False
+            with patch.object(
+                pub_mod,
+                "publish_to_feishu",
+                return_value={"verified_ok": False, "mode": "AUTHORIZED_LIVE_WRITE"},
+            ):
+                rc = pub_mod.main(
+                    [
+                        "publish",
+                        "--workspace",
+                        str(p),
+                        "--task-id",
+                        "demo",
+                        "--zip",
+                        str(out_zip),
+                        "--user-authorized",
+                        "--emergency-bypass-preqa",
+                    ]
+                )
+                self.assertEqual(rc, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

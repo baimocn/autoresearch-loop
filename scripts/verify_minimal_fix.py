@@ -236,6 +236,10 @@ def verify_repair(
                     "executed": True,
                     "verdict": cand_rep["gate_verdict"],
                     "severity_counts": cand_rep["severity_counts"],
+                    "static_056_verdict": cand_rep.get("static_056_verdict", cand_rep["gate_verdict"]),
+                    "static_056_counts": cand_rep.get("static_056_counts", cand_rep["severity_counts"]),
+                    "rollout_rev689_verdict": cand_rep.get("rollout_rev689_verdict"),
+                    "rollout_rev689_counts": cand_rep.get("rollout_rev689_counts", {"P0": 0, "P1": 0, "P2": 0}),
                     "new_gate_regressions": [],
                 }
                 if cand_rep["severity_counts"]["P0"] > 0:

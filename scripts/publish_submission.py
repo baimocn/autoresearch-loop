@@ -80,18 +80,21 @@ def clean_pack_directory(source_dir: Path, out_zip: Path) -> dict[str, Any]:
     if task_tomls != ["workspace/harbor_task/task.toml"]:
         raise SystemExit(f"全包只允许存在唯一 workspace/harbor_task/task.toml，当前检出: {task_tomls}")
 
-    # Pre-pack launch script hygiene: block Windows CRLF & ensure executable bit on entry scripts
+    # Pre-pack hygiene: block Windows CRLF on active scripts, normalize .sh (0755) & .dockerignore (0644)
     for rel in rel_files:
+        sp = source_dir / rel
+        if Path(rel).name == ".dockerignore":
+            cur_mode = sp.stat().st_mode & 0o777
+            if cur_mode != 0o644:
+                os.chmod(sp, 0o644)
         if rel.startswith("workspace/harbor_task/") and Path(rel).suffix.lower() in {".sh", ".bash"}:
             if "paper_reproduction" in Path(rel).parts:
                 continue
-            sp = source_dir / rel
             if b"\r\n" in sp.read_bytes():
                 raise SystemExit(f"阻断打包：启动脚本 `{rel}` 包含 Windows CRLF (\\r\\n) 换行符，请先转为 Unix LF！")
-            if rel in {"workspace/harbor_task/tests/test.sh", "workspace/harbor_task/solution/solve.sh"}:
-                mode = sp.stat().st_mode
-                if not (mode & 0o111):
-                    os.chmod(sp, mode | 0o755)
+            mode = sp.stat().st_mode
+            if not (mode & 0o111):
+                os.chmod(sp, 0o755)
 
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = out_zip.with_suffix(".zip.tmp")
@@ -128,13 +131,18 @@ def clean_pack_directory(source_dir: Path, out_zip: Path) -> dict[str, Any]:
         if proc.returncode != 0:
             raise SystemExit(f"bsdtar 打包失败: {proc.stderr}")
     else:
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        import stat as _stat
+
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for rel in rel_files:
                 src = source_dir / rel
                 zinfo = zipfile.ZipInfo.from_file(src, arcname=rel)
+                zinfo.date_time = (1980, 1, 1, 0, 0, 0)
                 zinfo.compress_type = zipfile.ZIP_DEFLATED
+                fmode = src.stat().st_mode & 0o777
+                zinfo.external_attr = (_stat.S_IFREG | (fmode or 0o644)) << 16
                 with src.open("rb") as sf:
-                    zf.writestr(zinfo, sf.read())
+                    zf.writestr(zinfo, sf.read(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
 
     shutil.move(str(tmp_zip), str(out_zip))
     digest = sha256_file(out_zip)
@@ -374,6 +382,43 @@ def publish_to_feishu(
     if not up_resp.get("ok", True) or "error" in up_resp:
         raise SystemExit(f"Step A 上传新提交包失败（旧包未删除，线上状态安全）: {up_resp}")
 
+    # Step A.1: Mandatory post-upload readback BEFORE deleting old tokens or setting 返修完成!
+    # Prevents catastrophic empty-cell + 返修完成 state if large-file upload silently fails to attach.
+    mid_resp = run_lark_json(
+        [
+            "base",
+            "+record-get",
+            "--base-token",
+            base_token,
+            "--table-id",
+            table_id,
+            "--record-id",
+            record_id,
+            "--as",
+            "user",
+            "--format",
+            "json",
+        ]
+    )
+    mdata = mid_resp.get("data") or {}
+    mcols = mdata.get("fields") or []
+    mrow = (mdata.get("data") or [[]])[0]
+    mid_atts = mrow[mcols.index(pkg_col)] if pkg_col in mcols else []
+    old_token_set = set(old_tokens)
+    new_attached = [
+        a
+        for a in (mid_atts if isinstance(mid_atts, list) else [])
+        if isinstance(a, dict)
+        and a.get("file_token")
+        and str(a["file_token"]) not in old_token_set
+        and a.get("name") == zip_path.name
+    ]
+    if not new_attached:
+        raise SystemExit(
+            f"Step A.1 回读校验阻断：上传命令返回后线上单元格未检出新附件 `{zip_path.name}` "
+            f"(当前附件={mid_atts})。已自动中止后续删旧与状态更新，线上原有旧包与状态完好保留！"
+        )
+
     # Step B: Remove old attachment tokens (so cell strictly holds ONLY the 1 new zip)
     if old_tokens:
         rm_cmd = [
@@ -502,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
         emergency_bypass_preqa=args.emergency_bypass_preqa,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    if args.user_authorized and not res.get("verified_ok", False):
+        return 3
     return 0
 
 
