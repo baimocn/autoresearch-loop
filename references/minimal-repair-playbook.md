@@ -27,3 +27,7 @@
 1. **绝不盲写**：首次执行 `publish_submission.py publish` 必须**不带** `--user-authorized` 输出预演摘要（目标表、记录 ID、新包大小与 SHA-256、拟移除旧附件 Token、拟写入状态），经用户在对话中明确授权后方可带 `--user-authorized` 写入。
 2. **避让评测进行态**：线上状态含 `质检中` / `终检中` / `评测中` 时严禁上传替换附件。
 3. **先传新包、再删旧包、后改状态、最终回读**：严格保证任何时刻单元格内不出现空包断档，且最终严格只剩 **1 个**最新 `.zip` 附件。
+4. **本地预检 `.zip` 凭条硬锁（v4.5 铁律）**：
+   - 任何返修包在打包上传前，必须通过 `local_preqa_pack.py prepare -> 模型填满底稿与 blast_radius_ledger -> finalize` 生成 `<task>_local_preqa_<ver>_<ts>.zip`；
+   - `publish_submission.py publish --user-authorized` 强制校验 `--preqa-zip` 内嵌的 `local_preqa_gate_receipt.json` 与待上传 `.zip` 整包树 SHA-256 逐位一致且 `upload_ready == true`；改了哪怕 1 个字节未重新验卷，脚本直接阻断上传；
+   - 本地预检包统一带 `local_preqa` 命名前缀与 `"is_official_platform_report": false` 标记，`report_delta.py` 严禁将其与飞书下载的平台官方质检报告混用。

@@ -189,6 +189,290 @@ class TestRepairPipelineV41(unittest.TestCase):
             self.assertTrue(res["prior_reports"][-1].endswith("r_mid.json"))
             self.assertEqual(res["items"][0]["category"], "REGRESSION_NEWLY_INTRODUCED")
 
+    def test_v44_fanout_dedup_lineshift_immunity_and_frozen_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # 1. 0.5.6-current.2 multi-check_id fan-out with identical code + reason -> collapsed into 1 root cause!
+            r_fan = {
+                "version": "0.5.6-current.2",
+                "decision": "FAIL",
+                "checks": [{"id": c, "result": "不通过"} for c in ("G03", "QA02", "QA03", "QA04")],
+                "findings": [
+                    {
+                        "check_id": c,
+                        "code": "current.calibration_boundary_eval_order",
+                        "rule": "reference_calibration",
+                        "reason": "训练循环将边界 eval 移到末次采样/更新之后改变 RNG 状态，历史三 seed 不能证明同协议。",
+                        "evidence": ["workspace/harbor_task/solution/trainer.py:90"],
+                    }
+                    for c in ("G03", "QA02", "QA03", "QA04")
+                ],
+            }
+            (p / "fan.json").write_text(json.dumps(r_fan, ensure_ascii=False), encoding="utf-8")
+            res = analyze_delta(p / "fan.json", [])
+            self.assertEqual(len(res["items"]), 1)
+            self.assertEqual(res["items"][0]["related_check_ids"], ["G03", "QA02", "QA03", "QA04"])
+
+            # 2. Line-shift immunity in verify_repair + frozen train.log / result.json protection
+            src = p / "pkg"
+            ht = src / "workspace" / "harbor_task"
+            (ht / "environment" / "starter").mkdir(parents=True)
+            (ht / "environment" / "starter" / "init.py").write_text("x = 1\n", encoding="utf-8")
+            (ht / "tests").mkdir(parents=True)
+            (ht / "solution").mkdir(parents=True)
+            (src / "expert_evidence").mkdir(parents=True)
+            (src / "optimization_evidence" / "reference_runs" / "seed_1").mkdir(parents=True)
+            (src / "optimization_evidence" / "reference_runs" / "seed_1" / "train.log").write_text("ok\n", encoding="utf-8")
+            (ht / "task.toml").write_text(
+                '[agent]\ntimeout_sec = 600\n'
+                '[environment]\nbuild_timeout_sec = 600\n'
+                '[verifier]\ntimeout_sec = 300\nenvironment_mode = "separate"\n'
+                '[verifier.environment]\ngpus = 0\nbuild_timeout_sec = 600\n',
+                encoding="utf-8",
+            )
+            (ht / "instruction.md").write_text("# Task\nSolve `/workspace/solution/ans.py`. Disk: 10 GiB.\n", encoding="utf-8")
+            # Pre-existing P1 warning (CUDA 11.8) at line 6 after 5 comment lines
+            (ht / "environment" / "Dockerfile").write_text(
+                "# c1\n# c2\n# c3\n# c4\n# c5\nFROM nvidia/cuda:11.8.0-devel-ubuntu22.04\nCOPY starter/ /workspace/starter/\n",
+                encoding="utf-8",
+            )
+            (ht / "tests" / "Dockerfile").write_text(
+                "FROM python:3.11-slim\nCOPY g.py /tests/g.py\nCOPY test.sh /tests/test.sh\n",
+                encoding="utf-8",
+            )
+            (ht / "tests" / "test.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\nrm -f /logs/verifier/reward.json\npython3 /tests/g.py\n", encoding="utf-8")
+            (ht / "tests" / "g.py").write_text("import json, math, pathlib\nassert pathlib.Path('/workspace/solution/ans.py').is_file()\ns=0.5\nassert math.isfinite(s)\nopen('/logs/verifier/reward.json','w').write(json.dumps({'reward':s}))\n", encoding="utf-8")
+            (ht / "solution" / "solve.sh").write_text("#!/usr/bin/env bash\necho 'x=1' > /workspace/solution/ans.py\n", encoding="utf-8")
+
+            prev_zip = p / "prev.zip"
+            clean_pack_directory(src, prev_zip)
+
+            # Delete 4 comment lines in Dockerfile -> CUDA 11.8 warning shifts from line 6 to line 2; must NOT be a regression!
+            (ht / "environment" / "Dockerfile").write_text(
+                "# c1\nFROM nvidia/cuda:11.8.0-devel-ubuntu22.04\nCOPY starter/ /workspace/starter/\n",
+                encoding="utf-8",
+            )
+            ver_ok = verify_repair(
+                candidate=src,
+                prev_bundle=prev_zip,
+                allowed_files=["workspace/harbor_task/environment/Dockerfile"],
+                allow_frozen_edits=False,
+                out_dir=p / "ver_shift_ok",
+            )
+            self.assertTrue(ver_ok["passed"], msg=ver_ok)
+            self.assertEqual(ver_ok["qa_gates"].get("new_gate_regressions", []), [])
+
+            # Touch frozen optimization_evidence/**/train.log -> must block!
+            (src / "optimization_evidence" / "reference_runs" / "seed_1" / "train.log").write_text("tampered\n", encoding="utf-8")
+            ver_tamper = verify_repair(
+                candidate=src,
+                prev_bundle=prev_zip,
+                allowed_files=None,
+                allow_frozen_edits=False,
+                out_dir=p / "ver_tamper",
+            )
+            self.assertFalse(ver_tamper["passed"])
+            self.assertTrue(any("冻结" in i for i in ver_tamper["blocking_issues"]))
+
+    def test_v45_local_preqa_zip_proof_of_review_and_blast_radius_locks(self) -> None:
+        qa_scripts = SKILL_ROOT.parent / "adversarial-engineering-qa" / "scripts"
+        if str(qa_scripts) not in sys.path:
+            sys.path.insert(0, str(qa_scripts))
+        import local_preqa_pack as preqa
+        from publish_submission import publish_to_feishu
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            src = p / "0999-完整提交包-v2"
+            ht = src / "workspace" / "harbor_task"
+            (ht / "environment" / "starter").mkdir(parents=True)
+            (ht / "tests").mkdir(parents=True)
+            (ht / "solution").mkdir(parents=True)
+            (src / "expert_evidence").mkdir(parents=True)
+            (src / "optimization_evidence").mkdir(parents=True)
+            (src / "paper_reproduction").mkdir(parents=True)
+            (src / "expert_evidence" / "README.md").write_text("# Evidence\n", encoding="utf-8")
+            (src / "optimization_evidence" / "README.md").write_text("# Optimization\n", encoding="utf-8")
+            (src / "paper_reproduction" / "README.md").write_text("# Paper\n", encoding="utf-8")
+
+            # v1 has gpu_types = ["H20", "L20"] in both task.toml and instruction.md
+            (ht / "task.toml").write_text(
+                'schema_version = "1.3"\n'
+                'artifacts = ["/workspace/solution"]\n'
+                '[task]\nname = "autoresearch/demo-0999"\nversion = "1.0.0"\n'
+                '[environment]\ncpus = 4\nmemory_mb = 8192\nstorage_mb = 16384\ngpus = 1\ngpu_types = ["H20", "L20"]\nbuild_timeout_sec = 600\n'
+                '[agent]\ntimeout_sec = 3600\n'
+                '[verifier]\ntimeout_sec = 600\nenvironment_mode = "separate"\ndockerfile = "tests/Dockerfile"\ncontext = "tests/"\nentrypoint = "/tests/test.sh"\n'
+                '[verifier.environment]\ncpus = 4\nmemory_mb = 8192\nstorage_mb = 8192\ngpus = 0\nbuild_timeout_sec = 600\n'
+                '[entrypoint]\nsolution_script = "solution/solve.sh"\ngrader_script = "tests/g.py"\ntest_script = "tests/test.sh"\n'
+                '[submit]\nreward_file = "/logs/verifier/reward.json"\n',
+                encoding="utf-8",
+            )
+            (ht / "instruction.md").write_text(
+                "# Task 0999\nResources: 4 CPUs, 8 GiB RAM, 16 GiB disk, GPU `H20` or `L20`.\nWrite `/workspace/solution/ans.py`.\n",
+                encoding="utf-8",
+            )
+            (ht / "environment" / "Dockerfile").write_text(
+                "FROM python:3.11.9-slim-bookworm\nCOPY starter/ /workspace/starter/\n",
+                encoding="utf-8",
+            )
+            (ht / "environment" / "starter" / "ans.py").write_text("x = 0\n", encoding="utf-8")
+            (ht / "tests" / "Dockerfile").write_text(
+                "FROM python:3.11.9-slim-bookworm\nCOPY g.py /tests/g.py\nCOPY test.sh /tests/test.sh\n",
+                encoding="utf-8",
+            )
+            (ht / "tests" / "test.sh").write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\nexport OMP_NUM_THREADS=1\nrm -f /logs/verifier/reward.json\npython3 /tests/g.py\n",
+                encoding="utf-8",
+            )
+            (ht / "tests" / "g.py").write_text(
+                "import json, math, pathlib, sys\n"
+                "p = pathlib.Path('/workspace/solution/ans.py')\n"
+                "if not p.is_file():\n"
+                "    open('/logs/verifier/reward.json','w').write(json.dumps({'reward': -10.0}))\n"
+                "    sys.exit(0)\n"
+                "s = 0.5\n"
+                "assert math.isfinite(s)\n"
+                "open('/logs/verifier/reward.json','w').write(json.dumps({'reward': s}))\n",
+                encoding="utf-8",
+            )
+            (ht / "solution" / "solve.sh").write_text(
+                "#!/usr/bin/env bash\npython3 /workspace/harbor_task/solution/ref.py 2>/dev/null || echo 'x = 1' > /workspace/solution/ans.py\n",
+                encoding="utf-8",
+            )
+            (ht / "solution" / "ref.py").write_text("open('/workspace/solution/ans.py', 'w').write('x = 1\\n')\n", encoding="utf-8")
+
+            v1_zip = p / "0999-完整提交包-v1.zip"
+            clean_pack_directory(src, v1_zip)
+
+            # Simulate the EXACT 0340 v38/v39 mistake: update task.toml gpu_types to RTX 4080 SUPER, forgetting instruction.md L20!
+            (ht / "task.toml").write_text(
+                (ht / "task.toml").read_text(encoding="utf-8").replace('"L20"', '"RTX 4080 SUPER"'),
+                encoding="utf-8",
+            )
+            prep_leaky = preqa.prepare_preqa(src, p / "prep_leaky", prev_bundle=v1_zip, task_id="0999", version_tag="v2")
+            self.assertGreaterEqual(prep_leaky["blast_radius_items_count"], 1)
+            ws_leaky = json.loads(Path(prep_leaky["worksheet_path"]).read_text(encoding="utf-8"))
+            hit_refs = [it["hit_ref"] for it in ws_leaky["blast_radius_ledger"]["items"]]
+            self.assertTrue(any("workspace/harbor_task/instruction.md" in r for r in hit_refs), msg=hit_refs)
+
+            # Unfilled worksheet MUST fail finalize (`upload_ready == False`, `inspection_complete == False`)
+            fin_bad = preqa.finalize_preqa(src, Path(prep_leaky["worksheet_path"]), p / "fin_bad")
+            self.assertFalse(fin_bad["upload_ready"])
+            self.assertFalse(fin_bad["inspection_complete"])
+
+            # Naming without `local_preqa` MUST raise ValueError
+            with self.assertRaises(ValueError):
+                preqa.finalize_preqa(src, Path(prep_leaky["worksheet_path"]), p / "fin_bad", zip_out=p / "report.zip")
+
+            # Feeding local_preqa zip to report_delta.py MUST raise ValueError (strict separation from official reports!)
+            with self.assertRaises(ValueError):
+                analyze_delta(Path(fin_bad["preqa_zip_path"]), [])
+
+            # Now fix instruction.md too so 0 stale L20 remains, re-prepare, fill worksheet completely, and finalize!
+            (ht / "instruction.md").write_text(
+                "# Task 0999\nResources: 4 CPUs, 8 GiB RAM, 16 GiB disk, GPU `gpu_types = [\"H20\", \"RTX 4080 SUPER\"]`.\nWrite `/workspace/solution/ans.py`.\n",
+                encoding="utf-8",
+            )
+            prep_clean = preqa.prepare_preqa(src, p / "prep_clean", prev_bundle=v1_zip, task_id="0999", version_tag="v2")
+            self.assertEqual(prep_clean["blast_radius_items_count"], 0)
+            ws = json.loads(Path(prep_clean["worksheet_path"]).read_text(encoding="utf-8"))
+
+            ev_default = ["workspace/harbor_task/task.toml:1-20", "workspace/harbor_task/instruction.md:1-3"]
+            # Fill engineering groups
+            for gname, gval in ws["engineering"].items():
+                if not isinstance(gval, dict):
+                    continue
+                gval["status"] = "pass"
+                gval["summary"] = f"本题 {gname} 经逐行核对 task.toml、test.sh 与 g.py 确认符合当前规范。"
+                gval["evidence"] = list(ev_default)
+                if gname == "score_paths":
+                    for bname, bval in gval["branches"].items():
+                        bval["summary"] = f"分支 {bname} 在 g.py 与 test.sh 中归因清晰、无混罚。"
+                        bval["outcome"] = "reward.json 写出或非零退出符合四路径契约"
+                        bval["evidence"] = ["workspace/harbor_task/tests/g.py:1-8"]
+
+            # Fill delivery_contract groups
+            for gname, gval in ws["delivery_contract"]["groups"].items():
+                gval["status"] = "not_applicable" if gname == "batch_acceptance" else "pass"
+                gval["summary"] = f"本题合同组 {gname} 经逐文件核对题面、配置与评分脚本确认自洽。"
+                gval["evidence"] = list(ev_default)
+                for dkey, dval in gval.get("details", {}).items():
+                    dval["status"] = "pass"
+                    dval["summary"] = f"子项 {gname}.{dkey} 经源码与配置逐行对照确认一致。"
+                    dval["evidence"] = list(ev_default)
+                if gname == "normalization_anchors":
+                    hw = gval["details"]["hardware_calibration"]
+                    hw.update(
+                        hardware_sensitive=False,
+                        hardware_mismatch_confirmed=False,
+                        formal_anchor_reused=False,
+                        target_protocol_calibrated=True,
+                    )
+                if gname == "new_intake_protocol":
+                    det = gval["details"]
+                    det["oracle_entry"].update(entry="solution/solve.sh", implementation_paths=["solution/ref.py"])
+                    det["formal_reward"].update(output_files=["/logs/verifier/reward.json"], json_main_key="reward")
+                    det["gate_penalty"].update(value=-10)
+                    det["dependency_lock"].update(locked=True)
+
+            for lst_key in ("current_056_delta_checks", "rollout_rev727_checks", "core_checks"):
+                for item in ws[lst_key]:
+                    item["status"] = "pass"
+                    item["summary"] = f"检查项 {item['id']} 已核对本题 task.toml、instruction.md 与评分入口，确认合规。"
+                    item["evidence"] = list(ev_default)
+
+            ws["key_files_coverage"]["content_read_complete"] = True
+            for fitem in ws["key_files_coverage"]["files"]:
+                fitem["disposition"] = "read"
+                fitem["read_ranges"] = [[1, fitem["lines"]]]
+
+            filled_ws_path = p / "prep_clean" / "filled_worksheet.json"
+            filled_ws_path.write_text(json.dumps(ws, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            fin_ok = preqa.finalize_preqa(src, filled_ws_path, p / "fin_ok")
+            self.assertTrue(fin_ok["upload_ready"], msg=fin_ok)
+            self.assertTrue(fin_ok["inspection_complete"])
+            preqa_zip = Path(fin_ok["preqa_zip_path"])
+            self.assertIn("0999_local_preqa_v2_", preqa_zip.name)
+
+            # Pack v2.zip and verify receipt matches BOTH directory and packed .zip!
+            v2_zip = p / "0999-完整提交包-v2.zip"
+            clean_pack_directory(src, v2_zip)
+            rec_ok = preqa.verify_preqa_receipt(v2_zip, preqa_zip)
+            self.assertTrue(rec_ok["valid"], msg=rec_ok)
+
+            # verify_minimal_fix with --require-preqa MUST pass with valid preqa_zip
+            ver_preqa_ok = verify_repair(
+                candidate=src,
+                prev_bundle=v1_zip,
+                allowed_files=["workspace/harbor_task/task.toml", "workspace/harbor_task/instruction.md"],
+                allow_frozen_edits=False,
+                out_dir=p / "ver_preqa_ok",
+                preqa_zip=preqa_zip,
+                require_preqa=True,
+            )
+            self.assertTrue(ver_preqa_ok["passed"], msg=ver_preqa_ok)
+
+            # Live upload without --preqa-zip MUST immediately abort before touching Feishu!
+            with self.assertRaises(SystemExit) as cm:
+                publish_to_feishu(
+                    workspace=p,
+                    task_id="0999",
+                    zip_path=v2_zip,
+                    repair_done_value="返修完成",
+                    user_authorized=True,
+                    preqa_zip=None,
+                )
+            self.assertIn("preqa-zip", str(cm.exception))
+
+            # Modify 1 byte in src after finalize -> receipt MUST immediately become invalid!
+            (ht / "instruction.md").write_text(
+                (ht / "instruction.md").read_text(encoding="utf-8") + "\n", encoding="utf-8"
+            )
+            rec_stale = preqa.verify_preqa_receipt(src, preqa_zip)
+            self.assertFalse(rec_stale["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()

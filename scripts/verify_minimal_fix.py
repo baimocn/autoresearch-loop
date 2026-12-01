@@ -16,6 +16,7 @@ Verifies that a repaired bundle directory or `.zip`:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import fnmatch
 import hashlib
 import json
@@ -53,14 +54,14 @@ FORBIDDEN_JUNK_PATTERNS = [
 
 
 def _is_frozen_evidence_path(rel_posix: str) -> bool:
-    """Robustly detect frozen historical trajectories & original reward files (no fragile fnmatch `**`)."""
+    """Robustly detect frozen historical trajectories, raw run logs, & original reward/result files."""
     p = PurePosixPath(rel_posix)
     parts = p.parts
     if not parts:
         return False
     if parts[0] in {"expert_evidence", "optimization_evidence"}:
         name = p.name.lower()
-        if name.startswith("trajectory") or name in {"reward.json", "reward.txt"}:
+        if name.startswith("trajectory") or name in {"reward.json", "reward.txt", "train.log", "run.log", "result.json"}:
             return True
     return False
 
@@ -80,6 +81,15 @@ def _find_qa_gate_runner() -> Path | None:
     for c in candidates:
         if c.is_file():
             return c.resolve()
+    return None
+
+
+def _find_preqa_packer() -> Path | None:
+    runner = _find_qa_gate_runner()
+    if runner is not None:
+        cand = runner.parents[1] / "scripts" / "local_preqa_pack.py"
+        if cand.is_file():
+            return cand.resolve()
     return None
 
 
@@ -120,7 +130,7 @@ def _syntax_check_files(root: Path, rel_paths: list[str]) -> list[str]:
         suf = fpath.suffix.lower()
         try:
             if suf == ".py":
-                py_compile.compile(str(fpath), doraise=True)
+                compile(fpath.read_bytes(), str(fpath), "exec")
             elif suf in {".sh", ".bash"}:
                 if b"\r\n" in fpath.read_bytes():
                     errors.append(f"{rel}: 含 Windows CRLF (\\r\\n) 换行符，Linux 容器将报错")
@@ -137,8 +147,10 @@ def _syntax_check_files(root: Path, rel_paths: list[str]) -> list[str]:
 
 
 def _gate_sig(f: dict[str, Any]) -> str:
-    ev0 = (f.get("evidence") or [""])[0]
-    return f"{f.get('gate')}|{f.get('check_id')}|{f.get('rule')}|{f.get('title')}|{ev0}"
+    """Line-number-invariant finding signature so line shifts in edited files do NOT cause false regressions."""
+    ev0 = str((f.get("evidence") or [""])[0])
+    ev_file = ev0.split(":", 1)[0]
+    return f"{f.get('gate')}|{f.get('check_id')}|{f.get('rule')}|{f.get('title')}|{ev_file}"
 
 
 def verify_repair(
@@ -147,6 +159,8 @@ def verify_repair(
     allowed_files: list[str] | None,
     allow_frozen_edits: bool,
     out_dir: Path,
+    preqa_zip: Path | None = None,
+    require_preqa: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     cand_hashes, cand_root, cand_tmp = _bundle_hashes(candidate)
@@ -206,12 +220,14 @@ def verify_repair(
         gate_runner = _find_qa_gate_runner()
         gate_summary: dict[str, Any] = {"executed": False}
         if gate_runner is not None:
+            no_bc_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
             cand_gate_dir = out_dir / "candidate_gates"
             subprocess.run(
-                [sys.executable, str(gate_runner), str(cand_root), "--out-dir", str(cand_gate_dir)],
+                [sys.executable, "-B", str(gate_runner), str(cand_root), "--out-dir", str(cand_gate_dir)],
                 capture_output=True,
                 text=True,
                 check=False,
+                env=no_bc_env,
             )
             cand_rep_path = cand_gate_dir / "qa_gate_report.json"
             if cand_rep_path.is_file():
@@ -229,21 +245,56 @@ def verify_repair(
                 if prev_root is not None:
                     prev_gate_dir = out_dir / "previous_gates"
                     subprocess.run(
-                        [sys.executable, str(gate_runner), str(prev_root), "--out-dir", str(prev_gate_dir)],
+                        [sys.executable, "-B", str(gate_runner), str(prev_root), "--out-dir", str(prev_gate_dir)],
                         capture_output=True,
                         text=True,
                         check=False,
+                        env=no_bc_env,
                     )
                     prev_rep_path = prev_gate_dir / "qa_gate_report.json"
                     if prev_rep_path.is_file():
                         prev_rep = json.loads(prev_rep_path.read_text(encoding="utf-8"))
-                        prev_sigs = {_gate_sig(f) for f in prev_rep.get("findings", [])}
-                        new_regs = [
-                            f for f in cand_rep.get("findings", []) if _gate_sig(f) not in prev_sigs
-                        ]
+                        prev_counts = Counter(_gate_sig(f) for f in prev_rep.get("findings", []))
+                        cand_list = cand_rep.get("findings", [])
+                        cand_counts = Counter(_gate_sig(f) for f in cand_list)
+                        added_counts = cand_counts - prev_counts
+                        seen_added: Counter[str] = Counter()
+                        new_regs: list[dict[str, Any]] = []
+                        for f in cand_list:
+                            sig = _gate_sig(f)
+                            if seen_added[sig] < added_counts[sig]:
+                                new_regs.append(f)
+                                seen_added[sig] += 1
                         gate_summary["new_gate_regressions"] = new_regs
                         if new_regs:
                             issues.append(f"相比上一版提交包新引入了 {len(new_regs)} 项闸门回归告警: {[r['title'] for r in new_regs]}")
+
+        # 5. Verify `<task>_local_preqa_*.zip` Proof-of-Review receipt when provided or required
+        preqa_summary: dict[str, Any] = {"checked": False}
+        if preqa_zip is not None or require_preqa:
+            if preqa_zip is None:
+                preqa_summary = {"checked": True, "valid": False, "reasons": ["未传入 --preqa-zip 本地预检报告压缩包"]}
+                issues.append("缺少必填的本地预检报告压缩包（--preqa-zip <task>_local_preqa_*.zip）")
+            else:
+                packer = _find_preqa_packer()
+                if packer is None:
+                    preqa_summary = {"checked": True, "valid": False, "reasons": ["未找到 local_preqa_pack.py"]}
+                    issues.append("未找到 adversarial-engineering-qa/scripts/local_preqa_pack.py 验卷器")
+                else:
+                    proc_r = subprocess.run(
+                        [sys.executable, "-B", str(packer), "verify-receipt", str(cand_root), "--preqa-zip", str(preqa_zip)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                    try:
+                        preqa_summary = {"checked": True, **json.loads(proc_r.stdout)}
+                    except Exception:
+                        preqa_summary = {"checked": True, "valid": False, "reasons": [proc_r.stderr.strip() or proc_r.stdout.strip()]}
+                    if not preqa_summary.get("valid"):
+                        for r in preqa_summary.get("reasons", ["本地预检凭条校验未通过"]):
+                            issues.append(f"[本地预检凭条阻断] {r}")
 
         passed = len(issues) == 0
         result = {
@@ -257,6 +308,7 @@ def verify_repair(
                 "total_touched": len(modified) + len(added) + len(removed),
             },
             "qa_gates": gate_summary,
+            "local_preqa_receipt": preqa_summary,
             "blocking_issues": issues,
         }
         (out_dir / "verify_report.json").write_text(
@@ -276,6 +328,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prev-bundle", type=Path, help="Previous submitted .zip for minimal-surface diff & regression check")
     parser.add_argument("--allowed-files", nargs="*", help="Explicit relative file paths allowed to change")
     parser.add_argument("--allow-frozen-edits", action="store_true", help="Unlock frozen trajectory/reward check if explicitly required")
+    parser.add_argument("--preqa-zip", type=Path, default=None, help="Path to `<task>_local_preqa_<ver>_<ts>.zip` report archive")
+    parser.add_argument("--require-preqa", action="store_true", help="Require valid `<task>_local_preqa_*.zip` receipt to pass")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory to store verification artifacts")
     args = parser.parse_args(argv)
 
@@ -285,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
         allowed_files=args.allowed_files,
         allow_frozen_edits=args.allow_frozen_edits,
         out_dir=args.out_dir.expanduser().resolve(),
+        preqa_zip=args.preqa_zip,
+        require_preqa=args.require_preqa,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["passed"] else 1

@@ -1,9 +1,9 @@
 ---
 name: autoresearch-loop
-description: AutoResearch 题包飞书自适应盯盘告警与四步闭环返修 Skill（v4.3 生产加固版）。任何人接手即可自动检测并支持在对话内一键扫码绑定个人飞书账号，由模型智能解析飞书文档定位提交表并部署静默后台告警监测（支持新领题目自动同步）；一旦质检或终检变动立即向模型对话框告警，并执行「1.多轮对比（历史报告自动时序排序）定性新引入回归 -> 2.最优最小可行面修复 -> 3.内外层双轨硬闸门重验 -> 4.洁净打包上传并标记返修完成」闭环。
+description: AutoResearch 题包飞书自适应盯盘告警与四步闭环返修 Skill（v4.4 生产加固版）。任何人接手即可自动检测并支持在对话内一键扫码绑定个人飞书账号，由模型智能解析飞书文档定位提交表并部署静默后台告警监测（支持新领题目自动同步）；一旦质检或终检变动立即向模型对话框告警，并执行「1.多轮对比（自动时序排序 + 0.5.6-current.2 多检查项扇出根因聚合）定性新引入回归 -> 2.最优最小可行面修复 -> 3.行号偏移免疫的双轨硬闸门与冻结证据校验 -> 4.自适应超时洁净打包上传并标记返修完成」闭环。
 ---
 
-# AutoResearch 飞书自适应盯盘与四步闭环返修（v4.3）
+# AutoResearch 飞书自适应盯盘与四步闭环返修（v4.4）
 
 本 Skill 专职负责**题包提交后的飞书全生命周期盯盘、实时告警与精准返修闭环**（未提交题包的交付前深度自检与多包编排由姊妹 Skill `adversarial-engineering-qa` 提供底层闸门支撑，并在本 Skill 的验证环节自动联动调用）。
 
@@ -89,26 +89,54 @@ python3 "<LOOP_SKILL_DIR>/scripts/report_delta.py" \
 - 严格遵循 `references/minimal-repair-playbook.md` 列出《三栏最小修复契约》（必改最小根因集 + 全关联副本清单 + 冻结红线清单）；
 - 由主力强模型执行最小化精准修改，严禁篡改冻结历史轨迹或原始实验分数。
 
-#### Step 3 · 上传前双重闭环验证（白名单 Diff + 语法/CRLF + 质检内外层硬闸门）
-```bash
-python3 "<LOOP_SKILL_DIR>/scripts/verify_minimal_fix.py" \
-  /path/to/repaired_bundle_dir \
-  --prev-bundle /path/to/curr_submitted.zip \
-  --allowed-files workspace/harbor_task/tests/grader.py \
-  --out-dir ./reports/_verify_current
-```
-- 必须全部通过：① 修改文件 100% 落在最小白名单且未触碰冻结历史证据；② 无 `.pyc`/`__pycache__`/CRLF/多余 `task.toml`；③ 语法全过；④ 自动联动运行 `adversarial-engineering-qa` 内外层硬闸门满足 `P0 == 0` 且 `new_gate_regressions == 0`。
-
-#### Step 4 · 洁净打包、受控上传替换与标记「返修完成」
-1. **洁净重打包（自动校验 LF 行尾与 `.sh` 可执行位）并生成 Dry-Run 上传预案**：
+#### Step 3 · 上传前强制底稿验卷、波及对账与本地预检 `.zip` 报告锁死（严禁仅跑静态脚本直接上传！）
+1. **生成返修波及半径对账单与空白预检考卷（`local_preqa_pack.py prepare`）**：
    ```bash
-   python3 "<LOOP_SKILL_DIR>/scripts/publish_submission.py" pack /path/to/repaired_bundle_dir ./submissions/<task>-完整提交包-v<N+1>.zip
-   python3 "<LOOP_SKILL_DIR>/scripts/publish_submission.py" publish --workspace "$PWD" --task-id <task> --zip ./submissions/<task>-完整提交包-v<N+1>.zip
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<QA_SKILL_DIR>/scripts/local_preqa_pack.py" prepare \
+     /path/to/repaired_bundle_dir \
+     --prev-bundle /path/to/curr_submitted.zip \
+     --out-dir /tmp/preqa_repair
    ```
-2. **向用户展示预演摘要并请求明确授权**（未经确认绝不写飞书！）。
-3. **获用户明确同意后，执行四步原子写回与线上回读核验**：
+2. **模型逐项填满 `/tmp/preqa_repair/preqa_worksheet.json` 并通过程序验卷打包（`finalize`）**：
+   - 必须逐条处置 `blast_radius_ledger.items`（所有被替换旧字面量如旧卡型、旧 UID、旧参数在全包的残留命中），并填满 6 工程组 + 6 合同组 + `0.5.6-current.2` + `rev 727` + 41 核心检查项的正向 `summary` 与真实 `path:start-end` 证据；
    ```bash
-   python3 "<LOOP_SKILL_DIR>/scripts/publish_submission.py" publish --workspace "$PWD" --task-id <task> --zip ./submissions/<task>-完整提交包-v<N+1>.zip --user-authorized
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<QA_SKILL_DIR>/scripts/local_preqa_pack.py" finalize \
+     /path/to/repaired_bundle_dir \
+     --worksheet /tmp/preqa_repair/preqa_worksheet.json \
+     --out-dir ./reports/_local_preqa
+   ```
+   *(产出与官方严格区分命名的 `./reports/_local_preqa/<task>_local_preqa_<ver>_<ts>.zip` 报告压缩包及内嵌 `local_preqa_gate_receipt.json` 凭条)*
+3. **执行最小可行面 Diff + 冻结红线 + 双轨闸门 + 预检凭条联合核验**：
+   ```bash
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<LOOP_SKILL_DIR>/scripts/verify_minimal_fix.py" \
+     /path/to/repaired_bundle_dir \
+     --prev-bundle /path/to/curr_submitted.zip \
+     --allowed-files workspace/harbor_task/tests/grader.py \
+     --require-preqa \
+     --preqa-zip ./reports/_local_preqa/<task>_local_preqa_<ver>_<ts>.zip \
+     --out-dir ./reports/_verify_current
+   ```
+   - 必须全部通过：① 修改文件 100% 落在最小白名单且未触碰冻结历史证据；② 无 `.pyc`/`__pycache__`/CRLF/多余 `task.toml`；③ 语法全过；④ `P0 == 0` 且 `new_gate_regressions == 0`；⑤ `local_preqa_gate_receipt` 哈希与待传包完全一致且 `upload_ready == true`。
+
+#### Step 4 · 洁净打包、凭条绑定上传与标记「返修完成」
+1. **洁净重打包并生成附带 `--preqa-zip` 凭条核验的 Dry-Run 上传预案**：
+   ```bash
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<LOOP_SKILL_DIR>/scripts/publish_submission.py" pack /path/to/repaired_bundle_dir ./submissions/<task>-完整提交包-v<N+1>.zip
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<LOOP_SKILL_DIR>/scripts/publish_submission.py" publish \
+     --workspace "$PWD" \
+     --task-id <task> \
+     --zip ./submissions/<task>-完整提交包-v<N+1>.zip \
+     --preqa-zip ./reports/_local_preqa/<task>_local_preqa_<ver>_<ts>.zip
+   ```
+2. **向用户展示预演摘要及本地预检 `.zip` 报告结论，请求明确授权**（未经确认绝不写飞书！）。
+3. **获用户明确同意后，执行四步原子写回与线上回读核验**（未传有效 `--preqa-zip` 将被脚本硬拦截 `exit(2)`）：
+   ```bash
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<LOOP_SKILL_DIR>/scripts/publish_submission.py" publish \
+     --workspace "$PWD" \
+     --task-id <task> \
+     --zip ./submissions/<task>-完整提交包-v<N+1>.zip \
+     --preqa-zip ./reports/_local_preqa/<task>_local_preqa_<ver>_<ts>.zip \
+     --user-authorized
    ```
    *(自动完成：校验线上非 `质检中` 且互斥链接列为空 -> 上传新 zip -> 移除旧附件 Token -> 更新 `返修状态=返修完成` -> 回读确认唯一附件与状态 -> 记入 `.watch/publish_history.jsonl`)*
 

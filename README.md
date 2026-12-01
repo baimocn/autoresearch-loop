@@ -1,9 +1,9 @@
-# autoresearch-loop (`v4.3` · 飞书自适应盯盘与四步闭环返修 Skill)
+# autoresearch-loop (`v4.4.0` · 飞书自适应盯盘与四步闭环返修 Skill)
 
 面向已提交 AutoResearch / Harbor 论文评测题包的**飞书账号对话内一键绑定、智能寻表盯盘、低打扰本地告警与四步最小可行面闭环返修 Skill**。
 
 > - 旧版 `v2.x ~ v3.x` 已归档至 `legacy/v3-archive` 分支。
-> - 未提交题包的交付前深度质检与多包编排由姊妹仓库 [`adversarial-engineering-qa`](https://github.com/baimocn/adversarial-engineering-qa)（`v4.3.1` 双轨版）提供，并在本仓库 `scripts/verify_minimal_fix.py` 中自动联动调用。
+> - 未提交题包的交付前深度质检与多包编排由姊妹仓库 [`adversarial-engineering-qa`](https://github.com/baimocn/adversarial-engineering-qa)（`v4.5.0` 强制底稿验卷版）提供，并在本仓库 `scripts/verify_minimal_fix.py` 中自动联动调用；其 `local_preqa_pack.py` 产出的哈希绑定凭条是本仓库真实上传的**强制准入凭证**。
 
 ---
 
@@ -15,8 +15,8 @@
 4. **四步最小可行面闭环返修引擎**：
    - **Step 1 · 多轮对比定性回归**（`scripts/report_delta.py`）：原生直读未解压飞书 `.zip` 报告、已解压目录或 `report.json`，按内嵌时间戳/mtime **自动时序升序重排多份 `--prior` 历史报告**（支持 `--preserve-order` 显式顺序），结合 `source_manifest` SHA-256 输出四象限定性（`REGRESSION_NEWLY_INTRODUCED` / `CARRYOVER_INCOMPLETE_FIX` / `NEWLY_EXPOSED_LEGACY` / `PLATFORM_OR_INSPECTION_FAULT`）；
    - **Step 2 · 最小可行面修复**：依据 `references/minimal-repair-playbook.md` 锁定最小根因集、关联副本与冻结红线；
-   - **Step 3 · 双重闭环重验**（`scripts/verify_minimal_fix.py`）：校验最小文件白名单 Diff、冻结轨迹零篡改、无 `.pyc`/CRLF/多余 `task.toml`、语法全过，并自动联动 `adversarial-engineering-qa` 双轨硬闸门验证零回归；
-   - **Step 4 · 洁净打包与受控原子发布**（`scripts/publish_submission.py`）：`bsdtar` 洁净打包（强制 LF 行尾与 `.sh` 可执行位校验）、评测进行态避让锁、强制 Dry-Run 预演与用户授权门禁，获批后原子执行「上传新包 → 移除旧附件 → 标记返修完成 → 线上回读核验」。
+   - **Step 3 · 双重闭环重验**（`scripts/verify_minimal_fix.py`）：校验最小文件白名单 Diff、冻结轨迹零篡改、无 `.pyc`/CRLF/多余 `task.toml`、语法全过，并自动联动 `adversarial-engineering-qa` 双轨硬闸门验证零回归；传入 `--preqa-zip` 时同步核验本地预检凭条与待传包哈希绑定；
+   - **Step 4 · 洁净打包与受控原子发布**（`scripts/publish_submission.py`）：`bsdtar` 洁净打包（强制 LF 行尾与 `.sh` 可执行位校验）、评测进行态避让锁、强制 Dry-Run 预演与用户授权门禁，**真实上传强制要求 `--preqa-zip` 本地预检凭条且哈希绑定一致、`upload_ready == true`**，获批后原子执行「上传新包 → 移除旧附件 → 标记返修完成 → 线上回读核验」。
 
 ---
 
@@ -51,16 +51,18 @@ python3 scripts/report_delta.py /path/to/new_report.zip \
   --prev-zip /path/to/prev.zip --curr-zip /path/to/curr.zip \
   --out-dir ./reports/_delta_current
 
-# 4. Step 3：最小可行面与双轨硬闸门联审
+# 4. Step 3：最小可行面与双轨硬闸门联审（--preqa-zip 同步核验本地预检凭条）
 python3 scripts/verify_minimal_fix.py /path/to/repaired_dir \
   --prev-bundle /path/to/curr.zip \
   --allowed-files workspace/harbor_task/tests/grader.py \
+  --preqa-zip ./reports/_local_preqa/<task>_local_preqa_<ver>_<ts>.zip \
   --out-dir ./reports/_verify_current
 
-# 5. Step 4：洁净打包 -> Dry-Run 预演 -> 用户确认后原子发布
+# 5. Step 4：洁净打包 -> Dry-Run 预演 -> 用户确认后原子发布（真实上传必须附带 --preqa-zip）
 python3 scripts/publish_submission.py pack /path/to/repaired_dir ./submissions/task-vN.zip
-python3 scripts/publish_submission.py publish --workspace "$PWD" --task-id <task> --zip ./submissions/task-vN.zip
-# 获用户明确同意后追加 --user-authorized 执行写入
+python3 scripts/publish_submission.py publish --workspace "$PWD" --task-id <task> --zip ./submissions/task-vN.zip \
+  --preqa-zip ./reports/_local_preqa/<task>_local_preqa_<ver>_<ts>.zip
+# 获用户明确同意后追加 --user-authorized 执行写入；缺少凭条或哈希不一致会被直接阻断
 
 # 6. 运行返修流水线单元测试
 python3 tests/test_repair_pipeline.py -v
@@ -70,6 +72,7 @@ python3 tests/test_repair_pipeline.py -v
 
 ## 版本演进
 
+- **`v4.4.0`**：① `report_delta.py` 新增 `0.5.6-current.2` 多 `check_id` 扇出同根因（相同 `code + reason`）自动聚合；② `verify_minimal_fix.py` 采用去行号多重集（`Counter`）签名比对，彻底消除文件增删行引发的既有告警行号偏移假回归，并将 `train.log` / `run.log` / `result.json` 纳入冻结证据保护；③ `publish_submission.py` 支持按包体积自适应上传超时保护；④ **上传准入凭条门禁**：`publish --user-authorized` 强制要求 `--preqa-zip <task>_local_preqa_*.zip`（由姊妹仓库 `adversarial-engineering-qa v4.5` 的 `local_preqa_pack.py` 生成），经 `verify-receipt` 核验整包树 SHA-256 绑定一致、`inspection_complete == true`、双轨 `P0 == 0`、`upload_ready == true` 后方可上传，杜绝未审透漏项的隧道视野式返修反复打回；`verify_minimal_fix.py --preqa-zip` 同步接入该核验。
 - **`v4.3`**：`report_delta.py` 新增多份 `--prior` 历史报告按 JSON 时间戳 / mtime 自动时序升序重排（及 `--preserve-order` 开关），彻底避免手工乱序传参颠倒「新引入回归」与「历史残留」定性；配套更新回归单测。
 - **`v4.1`**：新增对话内 Device Flow 飞书登录、`--sync-records` 新领题目动态同步、原装 `.zip` 报告直读、Zip-Slip 路径防护与打包前 CRLF/可执行位校验。
 - **`v4.0`**：Clean-slate 重构，与 `adversarial-engineering-qa` 解耦并建立四步闭环返修流水线。

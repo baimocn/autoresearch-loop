@@ -57,6 +57,10 @@ def _load_structured_report(path: Path) -> dict[str, Any]:
     if path.is_file() and zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as zf:
             names = zf.namelist()
+            if any(Path(n).name == "local_preqa_identity.json" for n in names) or "local_preqa" in path.stem.lower():
+                raise ValueError(
+                    f"检测到传入了本地预检报告 ({path.name})：report_delta.py 仅用于对比平台官方质检报告，严禁与本地预检报告混用！"
+                )
             json_cands = [n for n in names if Path(n).name == "report.json"]
             if json_cands:
                 obj = json.loads(zf.read(json_cands[0]).decode("utf-8"))
@@ -83,6 +87,10 @@ def _load_structured_report(path: Path) -> dict[str, Any]:
 
 
 def _parse_json_report_obj(obj: dict[str, Any], source_label: str) -> dict[str, Any]:
+    if obj.get("report_kind") == "LOCAL_ADVERSARIAL_PREQA" or obj.get("is_official_platform_report") is False:
+        raise ValueError(
+            f"检测到本地预检报告 JSON ({source_label})：report_delta.py 仅用于对比平台官方质检报告，严禁混用！"
+        )
     manifest = {
         str(m["path"]): str(m["sha256"])
         for m in (obj.get("source_manifest") or [])
@@ -243,14 +251,30 @@ def analyze_delta(
         "PLATFORM_OR_INSPECTION_FAULT": 0,
     }
 
-    seen_finding_keys: set[tuple[str, str]] = set()
+    # Collapse multi-check_id fan-out findings that share identical root-cause `code` + `reason` (0.5.6-current.2)
+    grouped_findings: list[dict[str, Any]] = []
+    by_root_cause: dict[tuple[str, str], dict[str, Any]] = {}
     for f in curr["findings"]:
         cid = str(f.get("check_id") or "UNKNOWN")
+        f_code = str(f.get("code") or "")
         reason_str = str(f.get("reason") or "")
-        dedup_key = (cid, reason_str)
-        if dedup_key in seen_finding_keys:
+        root_key = (f_code or str(f.get("rule") or ""), reason_str) if len(reason_str) > 20 else (f"{cid}:{f_code}", reason_str)
+        existing = by_root_cause.get(root_key)
+        if existing is not None:
+            rel_ids: list[str] = existing.setdefault("aggregated_check_ids", [existing["check_id"]])
+            if cid not in rel_ids:
+                rel_ids.append(cid)
             continue
-        seen_finding_keys.add(dedup_key)
+        entry_copy = dict(f)
+        entry_copy["check_id"] = cid
+        entry_copy["aggregated_check_ids"] = list(dict.fromkeys([cid, *[str(x) for x in (f.get("related_check_ids") or []) if x]]))
+        by_root_cause[root_key] = entry_copy
+        grouped_findings.append(entry_copy)
+
+    for f in grouped_findings:
+        cid = str(f.get("check_id") or "UNKNOWN")
+        agg_cids: list[str] = f.get("aggregated_check_ids") or [cid]
+        reason_str = str(f.get("reason") or "")
 
         ev_list = list(dict.fromkeys(str(e) for e in (f.get("evidence") or [])))
         ev_files = list(dict.fromkeys(_strip_ref_pos(e) for e in ev_list if _strip_ref_pos(e)))
@@ -262,13 +286,14 @@ def analyze_delta(
         elif latest_prior is None:
             cat = "NEWLY_EXPOSED_LEGACY"
             rationale = "首轮质检报告基线项（无前序报告对比）。"
-        elif cid in prior_failed_checks:
+        elif any(c in prior_failed_checks for c in agg_cids):
+            hit_prior = [c for c in agg_cids if c in prior_failed_checks]
             cat = "CARRYOVER_INCOMPLETE_FIX"
             rationale = (
-                f"上一轮检查项 `{cid}` 即为未通过；"
+                f"上一轮检查项 `{','.join(hit_prior)}` 即为未通过；"
                 + (f"虽修改了 {touched_ev} 但问题仍未彻底消除或遗漏了关联副本。" if touched_ev else "关联证据文件在上轮返修中未被触达。")
             )
-        elif touched_ev or (not prev_manifest and cid not in all_historical_failed_checks):
+        elif touched_ev or (not prev_manifest and not any(c in all_historical_failed_checks for c in agg_cids)):
             if prev_manifest and not touched_ev and ev_files:
                 cat = "NEWLY_EXPOSED_LEGACY"
                 rationale = f"上一轮 `{cid}` 未报错，且证据文件 {ev_files} 的 SHA-256 与上一轮完全一致（属评审深挖或规则升级新暴露存量项）。"
@@ -286,9 +311,11 @@ def analyze_delta(
             {
                 "category": cat,
                 "check_id": cid,
+                "related_check_ids": agg_cids,
+                "code": f.get("code"),
                 "rule": f.get("rule"),
                 "responsibility": f.get("responsibility", "author"),
-                "reason": f.get("reason"),
+                "reason": reason_str,
                 "remediation": f.get("remediation"),
                 "evidence": ev_list,
                 "touched_evidence_files": touched_ev,
@@ -340,9 +367,11 @@ def render_delta_md(result: dict[str, Any]) -> str:
     }
     for idx, item in enumerate(result["items"], start=1):
         ev = "；".join(f"`{e}`" for e in item["evidence"]) or "无显式文件行号"
+        cids_str = " / ".join(item.get("related_check_ids") or [item["check_id"]])
+        code_sfx = f" · `{item['code']}`" if item.get("code") else ""
         lines.extend(
             [
-                f"## {idx}. [{badge[item['category']]}] `{item['check_id']}` ({item.get('rule') or 'N/A'})",
+                f"## {idx}. [{badge[item['category']]}] `{cids_str}` ({item.get('rule') or 'N/A'}{code_sfx})",
                 f"- **定性依据**: {item['classification_rationale']}",
                 f"- **报告原因**: {item['reason']}",
                 f"- **平台建议修改**: {item.get('remediation') or '按最小可行面定位修复'}",

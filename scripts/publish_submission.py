@@ -192,6 +192,24 @@ def _detect_field_type(base_token: str, table_id: str, field_name: str) -> str:
     return "select"
 
 
+def _find_preqa_packer() -> Path | None:
+    candidates: list[Path] = []
+    if os.environ.get("AUTORESEARCH_QA_DIR"):
+        candidates.append(Path(os.environ["AUTORESEARCH_QA_DIR"]).expanduser() / "scripts" / "local_preqa_pack.py")
+    candidates.extend(
+        [
+            Path(__file__).resolve().parents[2] / "adversarial-engineering-qa" / "scripts" / "local_preqa_pack.py",
+            Path.cwd() / ".agents" / "skills" / "adversarial-engineering-qa" / "scripts" / "local_preqa_pack.py",
+            Path.home() / ".agents" / "skills" / "adversarial-engineering-qa" / "scripts" / "local_preqa_pack.py",
+            Path.home() / ".gemini" / "antigravity" / "skills" / "adversarial-engineering-qa" / "scripts" / "local_preqa_pack.py",
+        ]
+    )
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
 def publish_to_feishu(
     *,
     workspace: Path,
@@ -200,6 +218,8 @@ def publish_to_feishu(
     repair_done_value: str,
     user_authorized: bool,
     force_while_busy: bool = False,
+    preqa_zip: Path | None = None,
+    emergency_bypass_preqa: bool = False,
 ) -> dict[str, Any]:
     zip_path = zip_path.expanduser().resolve()
     if not zip_path.is_file() or not zipfile.is_zipfile(zip_path):
@@ -210,6 +230,32 @@ def publish_to_feishu(
         tomls = [n for n in zf.namelist() if Path(n).name == "task.toml"]
         if tomls != ["workspace/harbor_task/task.toml"]:
             raise SystemExit(f"阻断上传：压缩包内 task.toml 异常 ({tomls})，必须唯一位于 workspace/harbor_task/task.toml")
+
+    # Mandatory Proof-of-Review Receipt Gate (`<task>_local_preqa_*.zip`)
+    preqa_verification: dict[str, Any] = {"checked": False}
+    if preqa_zip is not None:
+        packer = _find_preqa_packer()
+        if packer is None:
+            raise SystemExit("阻断上传：未找到 local_preqa_pack.py，无法核验 --preqa-zip 凭条。")
+        proc_v = subprocess.run(
+            [sys.executable, "-B", str(packer), "verify-receipt", str(zip_path), "--preqa-zip", str(preqa_zip)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        try:
+            preqa_verification = {"checked": True, **json.loads(proc_v.stdout)}
+        except Exception:
+            raise SystemExit(f"阻断上传：解析 --preqa-zip 核验结果失败: {proc_v.stderr or proc_v.stdout}")
+        if not preqa_verification.get("valid"):
+            raise SystemExit(f"阻断上传：本地预检报告凭条未通过核验: {preqa_verification.get('reasons')}")
+    elif user_authorized and not emergency_bypass_preqa:
+        raise SystemExit(
+            "阻断上传（缺少本地对抗预检报告凭条 --preqa-zip）：\n"
+            "  为杜绝未审透漏项反复返修，真实上传前必须先用 local_preqa_pack.py 完成结构化底稿验卷与波及对账，\n"
+            "  并传入生成的 `<task>_local_preqa_<ver>_<ts>.zip`（含哈希绑定的 local_preqa_gate_receipt.json）！"
+        )
 
     target = _resolve_task_target(workspace, task_id)
     base_token = target["base_token"]
@@ -288,6 +334,9 @@ def publish_to_feishu(
         "repair_status_column": repair_col,
         "repair_status_payload": {repair_col: formatted_status_val},
         "live_statuses": live_statuses,
+        "preqa_receipt_status": (
+            preqa_verification if preqa_zip is not None else ("BYPASSED_EMERGENCY" if emergency_bypass_preqa else "MISSING_REQUIRED_FOR_LIVE_UPLOAD")
+        ),
     }
 
     if not user_authorized:
@@ -298,7 +347,8 @@ def publish_to_feishu(
     if not lark:
         raise SystemExit("未找到 lark-cli")
 
-    # Step A: Upload new attachment
+    # Step A: Upload new attachment (adaptive timeout for multi-GB archives over throttled links)
+    adaptive_timeout = max(900, int(zip_path.stat().st_size / (180 * 1024)) + 300)
     up_resp = run_lark_json(
         [
             "base",
@@ -319,7 +369,7 @@ def publish_to_feishu(
             "json",
         ],
         retries=2,
-        timeout=900,
+        timeout=adaptive_timeout,
     )
     if not up_resp.get("ok", True) or "error" in up_resp:
         raise SystemExit(f"Step A 上传新提交包失败（旧包未删除，线上状态安全）: {up_resp}")
@@ -430,6 +480,8 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--task-id", required=True, help="Task ID in watch_profile.json (e.g. 0340, auto0340)")
     p_pub.add_argument("--zip", dest="zip_path", type=Path, required=True)
     p_pub.add_argument("--repair-done-value", default="返修完成")
+    p_pub.add_argument("--preqa-zip", type=Path, default=None, help="Mandatory `<task>_local_preqa_<ver>_<ts>.zip` Proof-of-Review archive for live upload")
+    p_pub.add_argument("--emergency-bypass-preqa", action="store_true", help="Emergency manual override only (logged to publish_history.jsonl)")
     p_pub.add_argument("--user-authorized", action="store_true", help="Execute live Feishu write after explicit user approval")
     p_pub.add_argument("--force-while-busy", action="store_true")
 
@@ -446,6 +498,8 @@ def main(argv: list[str] | None = None) -> int:
         repair_done_value=args.repair_done_value,
         user_authorized=args.user_authorized,
         force_while_busy=args.force_while_busy,
+        preqa_zip=args.preqa_zip,
+        emergency_bypass_preqa=args.emergency_bypass_preqa,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
