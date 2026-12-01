@@ -1,4 +1,4 @@
-# autoresearch-loop (`v4.5.1` · 飞书自适应盯盘与四步闭环返修 Skill)
+# autoresearch-loop (`v4.5.2` · 飞书自适应盯盘与四步闭环返修 Skill)
 
 面向已提交 AutoResearch / Harbor 论文评测题包的**飞书账号对话内一键绑定、智能寻表盯盘、低打扰本地告警与四步最小可行面闭环返修 Skill**。
 
@@ -72,6 +72,7 @@ python3 tests/test_repair_pipeline.py -v
 
 ## 版本演进
 
+- **`v4.5.2`**：**原生内置 `--wait` 零 Token 对话值守阻塞等待器**（`scripts/lark_watch_daemon.py --wait --interval 60`）——替代高频唤醒大模型的定时 Cron：在纯 Python 后台循环轮询并自动容忍瞬时网络超时，自动过滤 `质检中` 及未清除 `返修完成`/无新报告的队列瞬态释放重试（全程 **0 模型 Token 消耗**），仅在真实新 `通过` 或新 `不通过` 报告落盘时退出并一次性唤醒 Agent 执行后续闭环。
 - **`v4.5.1`**：① **精准化 `report_delta.py` 回归定性（消除假新回归告警）**：未提供上轮题包清单（`--prev-zip`）时不再伪造 `REGRESSION_NEWLY_INTRODUCED`，而是归为 `NEWLY_EXPOSED_LEGACY`；有清单对比时进一步识别报告首句指名的主缺陷实现文件（如 `starter/evaluate.py`）是否真在上轮改动过，避免仅因参照文件改过无关行而将历史双端漂移误标为新回归；② **非脚本文件整篇行尾翻转噪音守卫**：`verify_minimal_fix.py` 新增 `diff.line_ending_warnings`，自动提示修改 `.md`/`.json`/`.py` 时意外将 `CRLF <-> LF` 全篇翻转造成的百行 diff 噪音；配套新增 `v4.5.1` 回归单测。
 - **`v4.5.0`**：① **修复大附件上传静默丢包致空单元格误标「返修完成」的高危缺陷**（`publish_submission.py` 新增 Step A.1 上传后立即回读门禁：未确认新 `file_token` 与文件名真实落表前，严禁执行 Step B 删旧附件与 Step C 标 `返修完成`；Step D 最终 `verified_ok == false` 时强制返回非零退出码 `3`，杜绝静默 `rc=0`）；② **`pack` 通用容器打包规范对齐 rev 819**：自动将全包 `.dockerignore` 权限归一化为 `0644`（防止 `0444` 导致 BuildKit 构建失败），将 `workspace/harbor_task/` 全部活跃 `.sh`/`.bash` 归一化为 `0755` LF，并在 Python `zipfile` 打包分支写入确定性时间戳与 POSIX 权限位；③ `verify_minimal_fix.py` 同步透传 `static_056` / `rollout_rev689` 双轨独立裁决与计数；④ 新增 `test_v450_publish_pre_delete_readback_guard_exit_code_and_dockerignore_perms` 回归单测。
 - **`v4.4.0`**：① `report_delta.py` 新增 `0.5.6-current.2` 多 `check_id` 扇出同根因（相同 `code + reason`）自动聚合；② `verify_minimal_fix.py` 采用去行号多重集（`Counter`）签名比对，彻底消除文件增删行引发的既有告警行号偏移假回归，并将 `train.log` / `run.log` / `result.json` 纳入冻结证据保护；③ `publish_submission.py` 支持按包体积自适应上传超时保护；④ **上传准入凭条门禁**：`publish --user-authorized` 强制要求 `--preqa-zip <task>_local_preqa_*.zip`（由姊妹仓库 `adversarial-engineering-qa v4.5` 的 `local_preqa_pack.py` 生成），经 `verify-receipt` 核验整包树 SHA-256 绑定一致、`inspection_complete == true`、双轨 `P0 == 0`、`upload_ready == true` 后方可上传，杜绝未审透漏项的隧道视野式返修反复打回；`verify_minimal_fix.py --preqa-zip` 同步接入该核验。

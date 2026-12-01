@@ -653,6 +653,35 @@ class TestRepairPipelineV41(unittest.TestCase):
             self.assertEqual(len(vres["diff"]["line_ending_warnings"]), 1)
             self.assertIn("CRLF 翻转为 LF", vres["diff"]["line_ending_warnings"][0])
 
+    def test_v452_zero_token_wait_filters_transient_queue_transitions(self) -> None:
+        """v4.5.2: Verify _is_terminal_outcome_alert ignores transient `质检中` pickup/release while waking on real pass/fail."""
+        import lark_watch_daemon as lwd
+
+        # 1. Transient pickup/release where `返修状态` is still `返修完成` -> False (do NOT burn LLM tokens!)
+        transient_al = {
+            "task_id": "2001",
+            "changes": [{"field": "静态质检状态", "old": "质检中", "new": ""}],
+            "downloaded_reports": [],
+        }
+        st_pending = {"fields": {"返修状态": "返修完成", "静态质检结果": "不通过", "静态质检状态": ""}}
+        self.assertFalse(lwd._is_terminal_outcome_alert(transient_al, st_pending))
+
+        # 2. Newly PASSED -> True
+        pass_al = {
+            "task_id": "2001",
+            "changes": [{"field": "静态质检结果", "old": "不通过", "new": "通过"}],
+            "downloaded_reports": [],
+        }
+        self.assertTrue(lwd._is_terminal_outcome_alert(pass_al, {"fields": {"返修状态": "", "静态质检结果": "通过"}}))
+
+        # 3. Newly FAILED with downloaded report -> True
+        fail_al = {
+            "task_id": "0823",
+            "changes": [{"field": "静态质检附件", "old": "old#1", "new": "new#2"}],
+            "downloaded_reports": [{"saved_path": "/tmp/rep.zip"}],
+        }
+        self.assertTrue(lwd._is_terminal_outcome_alert(fail_al, {"fields": {"返修状态": "", "静态质检结果": "不通过"}}))
+
 
 if __name__ == "__main__":
     unittest.main()

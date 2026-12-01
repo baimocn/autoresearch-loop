@@ -405,11 +405,91 @@ WantedBy=timers.target
     return {"service": str(service_path), "timer": str(timer_path), "unit": f"{unit_base}.timer"}
 
 
+def _is_terminal_outcome_alert(al: dict[str, Any], task_state: dict[str, Any]) -> bool:
+    """Return True if an alert represents a settled pass/fail outcome or new report (not transient queue pickup/release)."""
+    if al.get("downloaded_reports"):
+        return True
+    fields = (task_state or {}).get("fields") or {}
+    repair_st = str(fields.get("返修状态") or "")
+    for ch in al.get("changes") or []:
+        col = str(ch.get("field") or "")
+        new_v = str(ch.get("new") or "")
+        old_v = str(ch.get("old") or "")
+        # Newly passed static or final check
+        if ("结果" in col) and new_v == "通过" and old_v != "通过":
+            return True
+        # Genuinely new non-empty failure reason or new report attachment string
+        if any(k in col for k in ("理由", "原因", "附件")) and new_v and new_v != old_v:
+            return True
+        # Platform cleared `返修完成` without setting `通过` while not `质检中` -> settled rejection
+        if col == "返修状态" and old_v == "返修完成" and new_v == "":
+            s_st = str(fields.get("静态质检状态") or "")
+            s_res = str(fields.get("静态质检结果") or "")
+            if s_st != "质检中" and s_res == "不通过":
+                return True
+    # Ignore pure `质检中` pickup/release when `返修状态` is still `返修完成` and no report/reason changed
+    if repair_st == "返修完成":
+        return False
+    return False
+
+
+def wait_for_terminal_alert(
+    workspace: Path,
+    interval_sec: int,
+    max_wait_sec: int,
+    notify_desktop: bool = False,
+) -> int:
+    """Zero-token blocking watcher for agent background tasks: polls in Python and exits ONLY on settled outcomes."""
+    poll_once(workspace, init_only=False, notify_desktop=False)
+    state_file = workspace / ".watch" / "watch_state.json"
+    start = time.monotonic()
+    step = max(30, interval_sec)
+    print(f"[watcher] Zero-token blocking wait started (interval={step}s, max_wait={max_wait_sec}s)", flush=True)
+
+    while time.monotonic() - start < max_wait_sec:
+        time.sleep(step)
+        try:
+            alerts, _ = poll_once(workspace, init_only=False, notify_desktop=notify_desktop)
+        except Exception as exc:
+            print(f"[watcher] transient poll error ignored: {exc}", flush=True)
+            continue
+        if not alerts:
+            continue
+        curr_tasks = {}
+        if state_file.is_file():
+            try:
+                curr_tasks = json.loads(state_file.read_text(encoding="utf-8")).get("tasks", {})
+            except Exception:
+                curr_tasks = {}
+        settled = [al for al in alerts if _is_terminal_outcome_alert(al, curr_tasks.get(al.get("task_id", ""), {}))]
+        if settled:
+            print("[DIALOG_ALERT]", flush=True)
+            latest_md = workspace / ".watch" / "latest_alert.md"
+            if latest_md.is_file():
+                print(latest_md.read_text(encoding="utf-8"), flush=True)
+            else:
+                print(json.dumps(settled, ensure_ascii=False, indent=2), flush=True)
+            return 0
+        print(
+            f"[watcher] Ignored transient queue transition on {[a.get('task_id') for a in alerts]}; continuing wait...",
+            flush=True,
+        )
+
+    print("[WATCHER_TIMEOUT] Max wait window reached without settled outcome change.", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--init", action="store_true", help="Initialize baseline snapshot silently without alerting")
     parser.add_argument("--once", action="store_true", help="Poll once and emit [DIALOG_ALERT] if changed")
+    parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="Zero-token blocking wait: poll in background and exit ONLY when a settled pass/fail outcome or new report lands",
+    )
+    parser.add_argument("--max-wait-sec", type=int, default=14400, help="Max wait seconds for --wait mode (default: 14400s = 4h)")
     parser.add_argument("--sync-records", action="store_true", help="Discover newly claimed tasks for owner and update watch_profile.json")
     parser.add_argument("--daemon", action="store_true", help="Run continuous foreground loop")
     parser.add_argument("--interval", type=int, default=180, help="Polling interval in seconds (default: 180s = 3min)")
@@ -450,6 +530,14 @@ def main(argv: list[str] | None = None) -> int:
         _, errs = poll_once(ws, init_only=True)
         print(json.dumps({"initialized": True, "errors": errs}, ensure_ascii=False))
         return 1 if errs else 0
+
+    if args.wait:
+        return wait_for_terminal_alert(
+            ws,
+            interval_sec=args.interval,
+            max_wait_sec=args.max_wait_sec,
+            notify_desktop=args.notify_desktop,
+        )
 
     if args.daemon:
         while True:
